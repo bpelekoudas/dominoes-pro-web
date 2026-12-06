@@ -174,6 +174,15 @@ interface Cast {
   jordan: number;
 }
 
+/** Debug tables only. `?tier=shuffler` puts that current tier on the viewer. */
+function debugViewerRank(): PlayerView["players"][number]["rank"] {
+  const loc = globalThis.location;
+  if (!loc) return null;
+  const tierId = new URLSearchParams(loc.search).get("tier")?.trim() ?? "";
+  if (!tierId) return null;
+  return { rating: 0, provisional: tierId === "rookie", tierId, tierName: tierId, step: null };
+}
+
 function players(scores: Cast, counts: Cast, turn: keyof Cast, gamesWon = 0, seats = 4): PlayerView["players"] {
   const row: Array<[keyof Cast, string, string]> = [
     ["you", "Alex", "2hot4tv"],
@@ -194,7 +203,7 @@ function players(scores: Cast, counts: Cast, turn: keyof Cast, gamesWon = 0, sea
     bot: id !== "you",
     accountBot: false,
     difficulty: id === "you" ? null : ("medium" as const),
-    rank: null,
+    rank: id === "you" ? debugViewerRank() : null,
     avatarId: avatar,
     frameId: null,
     effectId: "glass",

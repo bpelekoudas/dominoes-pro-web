@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { MOTION } from "../../../rules/src/motion.js";
-import { handTally } from "./tally.js";
+import { handTally, shownTallyLines } from "./tally.js";
 import { playFeel } from "./synth.js";
 
 export function FeelCall({
@@ -114,29 +114,32 @@ export function FeelTally({
   winnerIds,
   awards,
   reduced,
+  showMath,
 }: {
   reason: "domino" | "locked" | "score";
   pipCounts: Record<string, number>;
   winnerIds: readonly string[];
   awards: Record<string, number>;
   reduced: boolean;
+  showMath: boolean;
 }) {
   const tally = handTally({ reason, pipCounts, winnerIds, awards });
-  const lineKey = tally.lines.join("\n");
-  const [step, setStep] = useState(reduced ? tally.lines.length - 1 : 0);
+  const lines = shownTallyLines(tally, showMath);
+  const lineKey = lines.join("\n");
+  const [step, setStep] = useState(reduced ? Math.max(0, lines.length - 1) : 0);
   const [seen, setSeen] = useState(lineKey);
   if (seen !== lineKey) {
     setSeen(lineKey);
-    setStep(reduced ? tally.lines.length - 1 : 0);
+    setStep(reduced ? Math.max(0, lines.length - 1) : 0);
   }
   useEffect(() => {
     if (reduced) return;
-    const timers = tally.lines.map((_, index) => window.setTimeout(() => setStep(index), index * 700));
+    const timers = lines.map((_, index) => window.setTimeout(() => setStep(index), index * 700));
     return () => {
       for (const timer of timers) window.clearTimeout(timer);
     };
   }, [lineKey, reduced]);
-  const text = tally.lines[Math.min(step, tally.lines.length - 1)] ?? "";
+  const text = lines[Math.min(step, Math.max(0, lines.length - 1))] ?? "";
   const spot = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
     const node = spot.current;
