@@ -14,6 +14,7 @@ import { matchLineSeed, winLineFor } from "./win-lines";
 import { Domino } from "./table";
 import { MatchCardFrame } from "./match-card-frame";
 import { FeelCall, FeelTally } from "./feel/overlay";
+import { scoreMathOn, viewerTierId } from "./score-math";
 import { pulse as feelPulse } from "./feel/haptics";
 import { playFeel } from "./feel/synth";
 import {
@@ -970,6 +971,7 @@ export function WinPreview({ mode }: { mode: WinPreviewMode }) {
             winnerIds={view.lastHand.winnerIds}
             awards={view.lastHand.leftoverAwards}
             reduced={win.reduced}
+            showMath={scoreMathOn(viewerTierId(view))}
           />
         ) : null}
         {win.plan && (win.stage === "pips" || win.stage === "banner") ? (
