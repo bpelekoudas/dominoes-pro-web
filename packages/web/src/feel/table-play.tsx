@@ -226,6 +226,7 @@ interface HandInput {
   seats?: number;
   play?: { playerId: string; tileId: string; endId: string; awarded: number; seq: number } | null;
   plays?: PlayerView["legalPlays"];
+  tableId?: string;
   knock?: { playerId: string; streak: number } | null;
   lastHand?: PlayerView["lastHand"];
   gamesWon?: number;
@@ -275,7 +276,7 @@ function makeView(input: HandInput): PlayerView {
     lastHand: input.lastHand ?? null,
     recap: null,
     quick: null,
-    tableId: "TBL-011",
+    tableId: input.tableId ?? "TBL-011",
     lastPlay: play
       ? { playerId: play.playerId, tileId: play.tileId, endId: play.endId, total: scored.total, awarded: play.awarded, seq: play.seq }
       : null,
@@ -596,20 +597,50 @@ function hitBeats(): FeelBeat[] {
   ];
 }
 
+/** Open spinner with a tile on every arm, so several ends are legal at once. */
+const SPIN: Step[] = [
+  ["lead", "6-6"],
+  ["west", "5-6"],
+  ["east", "4-6"],
+  ["north", "3-6"],
+  ["south", "2-6"],
+  ["west", "5-5"],
+  ["east", "4-4"],
+  ["north", "3-3"],
+  ["south", "2-2"],
+  ["west", "4-5"],
+  ["east", "3-4"],
+  ["north", "1-3"],
+  ["south", "1-2"],
+];
+
 /** Static real table with a chain pressed toward every opponent. */
 export function crowdView(): PlayerView {
-  const params = new URLSearchParams(location.search);
+  const params = typeof location === "undefined" ? new URLSearchParams() : new URLSearchParams(location.search);
   const seats = params.get("players") === "2" ? 2 : 4;
-  const long = params.get("chain") === "long";
+  const chainName = params.get("chain");
+  const long = chainName === "long";
+  const spin = chainName === "spin";
+  const drops = params.get("drops") === "1";
+  const chain = spin ? SPIN : long ? LONG : CROWD;
+  const handId = drops ? (spin ? "1-4" : long ? "0-1" : "1-6") : long ? "4-5" : "5-5";
+  let plays: PlayerView["legalPlays"] = long && !drops ? [{ tileId: "4-5", endId: "north", points: 0 }] : [];
+  if (drops) {
+    const [low, high] = handId.split("-").map((part) => Number(part));
+    plays = openEnds(boardFrom(chain))
+      .filter((end) => end.match === low || end.match === high)
+      .map((end) => ({ tileId: handId, endId: end.id, points: 0 }));
+  }
   return makeView({
-    chain: long ? LONG : CROWD,
-    hand: long ? ["4-5"] : ["5-5"],
+    chain,
+    hand: [handId],
     scores: { you: 15, rio: 40, sam: 22, jordan: 10 },
     counts: { you: 1, rio: 4, sam: 5, jordan: 4 },
     turn: "you",
     handNumber: 1,
     seats,
-    plays: long ? [{ tileId: "4-5", endId: "north", points: 0 }] : [],
+    plays,
+    tableId: params.get("slate") === "1" ? "TBL-013" : undefined,
   });
 }
 

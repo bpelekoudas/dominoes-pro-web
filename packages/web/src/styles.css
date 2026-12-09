@@ -417,27 +417,26 @@ input {
 .opponent-chip[data-edge="right"] .stack-meta { align-items: flex-end; }
 .stack-badge .seat-pips { position: static; transform: none; left: auto; right: auto; bottom: auto; margin-top: 1px; }
 .stack-badge .cpu-tag { display: none; }
+/* The quip takes the score's place. A flex sibling sat on the avatar and the pips. */
+.stack-badge { overflow: hidden; }
 .stack-badge .talk-line {
-  position: static;
-  left: auto;
-  right: auto;
+  position: absolute;
+  left: 2px;
+  right: 2px;
   top: auto;
-  bottom: auto;
+  bottom: 2px;
+  width: auto;
+  max-width: none;
+  height: 16px;
+  max-height: 16px;
+  margin: 0;
   transform: none;
   display: block;
-  width: auto;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-height: 16px;
-  margin-top: 2px;
-  white-space: nowrap;
+  text-align: center;
+  line-height: 16px;
 }
-.opponent-chip[data-edge="right"] .stack-badge .talk-line,
-.opponent-chip[data-edge="top"] .stack-badge .talk-line {
-  left: auto;
-  right: 0;
-}
+.stack-badge:has(.talk-line) .stack-meta,
+.stack-badge:has(.talk-line) .seat-pips { visibility: hidden; }
 .hand-tray > .opponent-chip[data-edge="right"] {
   position: absolute;
   top: 2px;
@@ -782,6 +781,23 @@ input {
 }
 .you-float { position: relative; z-index: 4; flex: none; display: flex; align-items: center; gap: 4px; }
 .you-float .seat-chip { overflow: hidden; }
+/* The quip fills the name column. It does not cover the portrait or run into the tray. */
+.you-float .talk-line {
+  position: absolute;
+  left: 36px;
+  right: 4px;
+  top: 2px;
+  bottom: 2px;
+  width: auto;
+  max-width: none;
+  height: auto;
+  max-height: none;
+  margin: 0;
+  transform: none;
+  display: flex;
+  align-items: center;
+}
+.you-float .seat-chip:has(.talk-line) .chip-text { visibility: hidden; }
 @keyframes talk-fade {
   0% { opacity: 0; }
   5% { opacity: 1; }
@@ -1065,7 +1081,7 @@ input {
   inset: -4px;
 }
 .end-cap.hot { box-shadow: inset 0 0 0 3px var(--gold); }
-.end-cap.aim { box-shadow: inset 0 0 0 4px var(--gold), 0 0 0 6px rgba(213, 163, 54, 0.55); }
+.end-cap.aim { box-shadow: inset 0 0 0 4px var(--gold); }
 .table-scroll.drop-ready { box-shadow: inset 0 0 0 3px var(--gold); }
 .actions { display: grid; gap: 8px; }
 .hand-tray {
@@ -4355,9 +4371,11 @@ html[data-feel-cues~="lead-change"] .seat-chip[data-feel="score"] .chip-name { c
     overflow: hidden;
   }
   .play-actions .profile-chip.compact .rank-number { text-overflow: ellipsis; }
-  .you-float { flex: 0 1 auto; min-width: 0; }
+  .you-float { flex: 0 1 auto; min-width: 0; overflow: hidden; }
   .you-float .chip-meta .rank-line { display: none; }
-  .you-float .seat-chip { max-width: min(52vw, 176px); }
+  /* The badge used to keep its max-content width after this row shrunk, so the
+     quip painted across the turn pill. It now shrinks with the row. */
+  .you-float .seat-chip { width: auto; min-width: 0; flex: 1 1 auto; max-width: min(52vw, 176px); }
   .tray-notices .seat-chip { max-width: min(52vw, 176px); }
   .turn-bar { width: 44px; }
   .your-turn { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }

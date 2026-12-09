@@ -430,6 +430,7 @@ function Choice<T extends string | number>({
 
 function FeelSeatsScreen() {
   const view = useMemo(() => crowdView(), []);
+  const [selectedTile, setSelectedTile] = useState<string | null>(() => new URLSearchParams(location.search).get("select"));
   return (
     <div className="feel-play-root" data-screen="feel-seats" data-players={view.players.length}>
       <Game
@@ -437,11 +438,11 @@ function FeelSeatsScreen() {
         chat={[]}
         error={null}
         status="live"
-        selectedTile={null}
+        selectedTile={selectedTile}
         chatOpen={false}
         dismissedHand={null}
         leaveArmed={false}
-        onSelect={() => undefined}
+        onSelect={setSelectedTile}
         onToggleChat={() => undefined}
         onDismiss={() => undefined}
         onLeaveArm={() => undefined}
@@ -753,7 +754,7 @@ export function Game({
                     pips={showCounts ? view.lastHand?.pipCounts[seat.player.id] ?? null : null}
                     low={showCounts && view.lastHand?.reason === "locked" && view.lastHand.winnerIds.includes(seat.player.id)}
                     forward={gameFocus === seat.player.id}
-                    talk={bubbleText(bubble, seat.player.id) || (notice?.playerId === seat.player.id ? notice.text : null)}
+                    talk={previewTalk(seat.player.id) || bubbleText(bubble, seat.player.id) || (notice?.playerId === seat.player.id ? notice.text : null)}
                   />
                 ))}
             </div>
@@ -791,7 +792,7 @@ export function Game({
                   pips={showCounts ? view.lastHand?.pipCounts[seat.player.id] ?? null : null}
                   low={showCounts && view.lastHand?.reason === "locked" && view.lastHand.winnerIds.includes(seat.player.id)}
                   forward={gameFocus === seat.player.id}
-                  talk={bubbleText(bubble, seat.player.id) || (notice?.playerId === seat.player.id ? notice.text : null)}
+                  talk={previewTalk(seat.player.id) || bubbleText(bubble, seat.player.id) || (notice?.playerId === seat.player.id ? notice.text : null)}
                 />
               ))}
             <div className="tray-notices">
@@ -805,7 +806,7 @@ export function Game({
                     pips={showCounts ? view.lastHand?.pipCounts[you.player.id] ?? null : null}
                     low={showCounts && view.lastHand?.reason === "locked" && view.lastHand.winnerIds.includes(you.player.id)}
                     forward={gameFocus === you.player.id}
-                    talk={bubbleText(bubble, you.player.id)}
+                    talk={previewTalk(you.player.id) || bubbleText(bubble, you.player.id)}
                   />
                   </>
                 ) : null}
@@ -1745,6 +1746,14 @@ function isReaction(text: string): boolean {
 function bubbleText(bubble: ChatLine | null, playerId: string): string | null {
   if (!bubble || bubble.playerId !== playerId) return null;
   return bubble.text;
+}
+
+/** Debug tables only. `?feel=seats&quip=all` holds a line on every badge. */
+function previewTalk(playerId: string): string | null {
+  if (!feelSeatsRequested()) return null;
+  const flag = new URLSearchParams(location.search).get("quip");
+  if (!flag || (flag !== "all" && flag !== playerId)) return null;
+  return "UH-OH... that's gonna leave a mark.";
 }
 
 function handKey(view: PlayerView): string {

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import type { PlayerView } from "@uhoh/rules";
-import { PHONE_HEIGHT, PHONE_WIDTH, straightBox, TILE_SHORT, type BoardLayout, type LayoutBox, type LayoutLimits, type PlacedEnd } from "../../rules/src/layout.js";
+import { PHONE_HEIGHT, PHONE_WIDTH, TILE_SHORT, type BoardLayout, type LayoutBox, type LayoutLimits, type PlacedEnd } from "../../rules/src/layout.js";
 import { scoreDeltaLabel, scoreFloaterPoint, scorePopupForPlay } from "./feel/score-delta.js";
 import { shouldRefitFelt } from "./portrait-lock";
 import { motionMs } from "../../rules/src/motion.js";
@@ -17,7 +17,6 @@ import {
   chainHeldAtHandEnd,
   type CameraPose,
   chainViewShift,
-  clampGhostToFelt,
   PINWHEEL_LONG_FRAC,
   PINWHEEL_MARGIN,
   safeRoom,
@@ -47,6 +46,7 @@ import {
   GHOST_HEIGHT,
   GHOST_WIDTH,
 } from "./drop.js";
+import { seatDropHighlights, slotBoxForEnd } from "./drop-highlight.js";
 import { faceRotation, PipHalf, SpinnerDot } from "./pips.js";
 
 const NO_SLOTS: Array<LayoutBox & { id: string }> = [];
@@ -631,7 +631,7 @@ export function Table({
   const slotBoxes = useMemo(() => {
     if (!layout || !slotKey) return NO_SLOTS;
     const ids = new Set(slotKey.split(","));
-    return layout.ends.filter((end) => ids.has(end.id)).map((end) => ({ ...nextSlotBox(layout, end, previewDouble), id: end.id }));
+    return layout.ends.filter((end) => ids.has(end.id)).map((end) => ({ ...slotBoxForEnd(layout, end, previewDouble), id: end.id }));
   }, [layout, slotKey, previewDouble]);
   const ghostFaces = useMemo(() => {
     const faces = new Map<string, { a: number; b: number; orientation: "horizontal" | "vertical" }>();
@@ -644,6 +644,21 @@ export function Table({
     return faces;
   }, [layout, focusTile, slotBoxes]);
   const slots = useScreenBoxes(stageRef, frame, shownScale, slotBoxes);
+  const tileScreens = useScreenBoxes(
+    stageRef,
+    frame,
+    shownScale,
+    slotKey && layout ? layout.tiles.map((tile) => ({ id: tile.tileId, x: tile.x, y: tile.y, w: tile.w, h: tile.h })) : NO_SLOTS,
+  );
+  const anchorScreens = useScreenBoxes(
+    stageRef,
+    frame,
+    shownScale,
+    slotKey && layout
+      ? layout.ends.filter((end) => slotKey.split(",").includes(end.id)).map((end) => ({ id: end.id, x: end.x, y: end.y, w: end.w, h: end.h }))
+      : NO_SLOTS,
+  );
+  const seatedSlots = seatHighlights(slots, tileScreens, anchorScreens, viewportRef.current);
   const feel = useLiveFeel(view);
   const pop = useScorePop(view.lastPlay);
   const { moment, dismissMoment } = useBigMoment(view.lastPlay, view.players, replayToken);
@@ -813,25 +828,14 @@ export function Table({
           }}
         />
       ) : null}
-      {slots.map((slot) => {
+      {seatedSlots.map((slot) => {
         const face = ghostFaces.get(slot.id) ?? null;
-        const viewport = viewportRef.current;
-        const felt = viewport?.getBoundingClientRect();
-        const inset = (name: string) => Number(viewport?.dataset[name] ?? 8);
-        const placed = felt
-          ? clampGhostToFelt(slot, {
-            left: felt.left + inset("playLeft"),
-            top: felt.top + inset("playTop"),
-            right: felt.right - inset("playRight"),
-            bottom: felt.bottom - inset("playBottom"),
-          })
-          : slot;
         return createPortal(
           <div
             key={slot.id}
             className="ghost-slot"
             data-end-id={slot.id}
-            style={{ left: placed.left, top: placed.top, width: placed.width, height: placed.height }}
+            style={{ left: slot.left, top: slot.top, width: slot.width, height: slot.height }}
           >
             {face ? <Domino a={face.a} b={face.b} orientation={face.orientation} /> : null}
           </div>,
@@ -1094,17 +1098,32 @@ function liveHandBox(playerId: string): SeatBox | null {
   return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
 }
 
-function nextSlotBox(layout: BoardLayout, end: PlacedEnd, isDouble: boolean): LayoutBox {
-  const tip = [...layout.tiles].reverse().find((tile) => tile.arm === end.id);
-  if (!tip) {
-    const center = layout.tiles[0];
-    if (!center) return end;
-    return straightBox(center, end.id, isDouble);
-  }
-  // A double, and the tile played on a double, stay on the current line.
-  const tipIsDouble = tip.direction === "north" || tip.direction === "south" ? tip.w > tip.h : tip.h > tip.w;
-  if (isDouble || tipIsDouble) return straightBox(tip, tip.direction, isDouble);
-  return layout.previews[end.id] ?? straightBox(tip, tip.direction, false);
+function seatHighlights(
+  slots: ScreenBox[],
+  tiles: ScreenBox[],
+  anchors: ScreenBox[],
+  viewport: HTMLDivElement | null,
+): ScreenBox[] {
+  if (slots.length === 0 || tiles.length === 0 || !viewport) return [];
+  const felt = viewport.getBoundingClientRect();
+  if (felt.width < 8 || felt.height < 8) return [];
+  const inset = (name: string) => Number(viewport.dataset[name] ?? 8);
+  const bounds = {
+    left: felt.left + inset("playLeft"),
+    top: felt.top + inset("playTop"),
+    right: felt.right - inset("playRight"),
+    bottom: felt.bottom - inset("playBottom"),
+  };
+  if (!(bounds.right > bounds.left + 8) || !(bounds.bottom > bounds.top + 8)) return [];
+  return seatDropHighlights({
+    seats: slots.map((slot) => ({
+      id: slot.id,
+      natural: slot,
+      anchor: anchors.find((box) => box.id === slot.id) ?? slot,
+    })),
+    tiles,
+    bounds,
+  });
 }
 
 interface ScreenBox {
