@@ -9,6 +9,11 @@ export function prefersRedirectSignIn(input: { userAgent: string; standalone: bo
   return input.iosTouchMac === true;
 }
 
+/** The Apple button stays off the sheet until the server sends a Services ID. */
+export function appleSignInEnabled(appleClientId: string | null | undefined): boolean {
+  return typeof appleClientId === "string" && appleClientId.trim().length > 0;
+}
+
 export function prefersRedirectSignInNow(): boolean {
   if (typeof navigator === "undefined") return false;
   const nav = navigator as Navigator & { standalone?: boolean };

@@ -8,7 +8,7 @@ Sign in is optional. It claims that guest. The user id does not change, so games
 
 On the live site, type a nickname and tap **Continue as guest**, **Create room**, or **Play vs computer**. Come back on the same phone and the name should still be there.
 
-**Sign in** opens Google, Apple, and email. Until the keys below are set, Google and Apple answer that they are not configured yet. Email, while score math is still on and Resend is not set, shows a one-time test link in the sheet and prints that same link in the Render log. The link lasts 15 minutes and works once. After Resend is set, the link is only emailed.
+**Sign in** opens Google and email. The Apple button is not on the sheet until the Apple values below are all set. Until Google's client id is set, the Google row tells you to use the email link. Email, while score math is still on and Resend is not set, shows a one-time test link in the sheet and prints that same link in the Render log. The link lasts 15 minutes and works once. After Resend is set, the link is only emailed.
 
 **Sign out** ends the account on this phone. It does not kick you out of a hand you already sat down in.
 
@@ -46,7 +46,7 @@ The server checks Google's signed ID token. It does not need a client secret for
 2. Register the domain `uhohdominoes.com` and set the return URL to `https://uhohdominoes.com/`. That is the exact `redirectURI` the page sends.
 3. Create a Sign in with Apple key. The key id is `APPLE_KEY_ID`. The team id is `APPLE_TEAM_ID`. Download the `.p8` file once and paste its PEM text into `APPLE_PRIVATE_KEY`.
 
-All four values have to be present or the Apple button stays in the "not configured" state. This version checks Apple's ID token with Apple's public keys. The private key is stored so the setup is complete; it is not written to the log.
+All four values have to be present or the server sends no Apple client id and the button stays off the sheet. Set them and the button comes back on the next page load. This version checks Apple's ID token with Apple's public keys. The private key is stored so the setup is complete; it is not written to the log. The Apple routes stay on the server either way.
 
 ## Email (Resend)
 

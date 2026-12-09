@@ -3,7 +3,7 @@ import { CATALOG } from "../../rules/src/catalog.js";
 import { BUILD_SHA } from "./build-sha";
 import { Leaderboard, ProfileStats, RankLine, type RankFacts } from "./rank";
 import { AvatarFace, AvatarPicker } from "./avatars";
-import { prefersRedirectSignInNow } from "./auth-surface";
+import { appleSignInEnabled, prefersRedirectSignInNow } from "./auth-surface";
 import { readRememberedAge, rememberAge } from "./home-model";
 
 export interface AccountUser extends RankFacts {
@@ -418,6 +418,7 @@ export function AccountLayer({ account }: { account: AccountController }) {
   const [googleReady, setGoogleReady] = useState(false);
   const googleClientId = window.__UHOH__?.googleClientId || null;
   const appleClientId = window.__UHOH__?.appleClientId || null;
+  const appleOn = appleSignInEnabled(appleClientId);
   const redirectSignIn = prefersRedirectSignInNow();
   const [appleState, setAppleState] = useState("");
 
@@ -599,7 +600,7 @@ export function AccountLayer({ account }: { account: AccountController }) {
           </label>
         ) : null}
         {account.page === "profile" ? (
-          <div className="provider-list" data-auth-ux={redirectSignIn ? "redirect" : "popup"} data-google={googleFailed ? "failed" : googleReady ? "ready" : googleClientId ? "waiting" : "off"}>
+          <div className="provider-list" data-auth-ux={redirectSignIn ? "redirect" : "popup"} data-apple={appleOn ? "on" : "off"} data-google={googleFailed ? "failed" : googleReady ? "ready" : googleClientId ? "waiting" : "off"}>
             {googleClientId && !googleFailed && (account.user?.ageOk || account.ageChecked) ? (
               <div className="google-host" ref={googleHost} />
             ) : null}
@@ -617,9 +618,11 @@ export function AccountLayer({ account }: { account: AccountController }) {
             >
               Sign in with Google
             </button>
-            <button type="button" className="provider-button apple" onClick={() => void startApple()} disabled={account.busy}>
-              Sign in with Apple
-            </button>
+            {appleOn ? (
+              <button type="button" className="provider-button apple" onClick={() => void startApple()} disabled={account.busy}>
+                Sign in with Apple
+              </button>
+            ) : null}
             <form
               onSubmit={(event) => {
                 event.preventDefault();

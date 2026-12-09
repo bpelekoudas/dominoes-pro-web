@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { prefersRedirectSignIn } from "./auth-surface";
+import { appleSignInEnabled, prefersRedirectSignIn } from "./auth-surface";
 
 describe("sign-in surface", () => {
   it("uses a redirect on iPhone Safari and in a home-screen app", () => {
@@ -8,6 +8,14 @@ describe("sign-in surface", () => {
     expect(prefersRedirectSignIn({ userAgent: iphone, standalone: false })).toBe(true);
     expect(prefersRedirectSignIn({ userAgent: "Mozilla/5.0 (Linux; Android 15) Chrome/130.0.0.0 Mobile", standalone: true })).toBe(true);
     expect(prefersRedirectSignIn({ userAgent: "Mozilla/5.0 (Macintosh)", standalone: false, iosTouchMac: true })).toBe(true);
+  });
+
+  it("hides Apple until a client id is configured", () => {
+    expect(appleSignInEnabled(null)).toBe(false);
+    expect(appleSignInEnabled(undefined)).toBe(false);
+    expect(appleSignInEnabled("")).toBe(false);
+    expect(appleSignInEnabled("   ")).toBe(false);
+    expect(appleSignInEnabled("com.example.service")).toBe(true);
   });
 
   it("keeps the popup on Android Chrome in a normal tab", () => {

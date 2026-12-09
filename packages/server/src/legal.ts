@@ -7,6 +7,8 @@ const ENTITY_SHORT = "Ironwood Hills, LLC";
 /**
  * The pages are static HTML, so they cannot learn the merge date on their own.
  * November 2026 is the month this draft is meant to go live.
+ * Apple sign-in is not offered until the server has an Apple client id, so this
+ * draft does not list it. Put Apple back in the account sentences when that button returns.
  */
 const EFFECTIVE = "November 2026";
 
@@ -67,7 +69,7 @@ function termsBody(): string {
     <h2>Table talk</h2>
     <p>Chat is for the people at your table. Do not harass anyone, post anyone's private information, or try to break the game. We can remove a message or an account that does.</p>
     <h2>Your account</h2>
-    <p>You can play as a guest, or sign in with Google, Apple, or an email link. There is no password. Signing in from a guest seat keeps that guest's name and games on the account you join, unless that sign-in already belongs to someone else. You choose before switching.</p>
+    <p>You can play as a guest, or sign in with Google or an email link. There is no password. Signing in from a guest seat keeps that guest's name and games on the account you join, unless that sign-in already belongs to someone else. You choose before switching.</p>
     <p>Settings can delete the account. That removes the nickname, the email, and the sign-in. Wins and rating stay, under the name Deleted. To ask about your data, email ${mailLink()}.</p>
     <h2>The service</h2>
     <p>The game is provided as it is. It can stop, change, or lose a hand when a phone drops. ${escapeHtml(ENTITY_SHORT)} is not liable for that beyond what the law already requires.</p>
@@ -81,8 +83,8 @@ function privacyBody(): string {
     <p>This notice is from ${escapeHtml(ENTITY)}. It starts in ${escapeHtml(EFFECTIVE)}. Questions go to ${mailLink()}.</p>
     <h2>What we store</h2>
     <ul>
-      <li>A nickname you choose, up to 16 letters. A Google or Apple profile name and picture are not saved. A new email account may start from the part of the address before the @.</li>
-      <li>An email address if you use Google, Apple, or an email link, and the provider's account id.</li>
+      <li>A nickname you choose, up to 16 letters. A Google profile name and picture are not saved. A new email account may start from the part of the address before the @.</li>
+      <li>An email address if you use Google or an email link, and the provider's account id.</li>
       <li>A player id, guest or signed-in, plus game stats: rating, wins, losses, season points, and accuracy.</li>
       <li>Table talk: the preset lines and the text you type, with the room and the seat.</li>
       <li>A bug report you choose to send: what you wrote, an optional screenshot, the build, room, seat, hand, player id, device and user agent, viewport, and recent error lines. Other players do not see it.</li>

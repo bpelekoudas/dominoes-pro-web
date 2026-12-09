@@ -502,6 +502,9 @@ describe("legal pages", () => {
       expect(terms.body).toContain("not redeemable for money");
       expect(privacy.body).toContain("card number");
       expect(privacy.body).toContain("nickname");
+      expect(privacy.body).not.toContain("Apple");
+      expect(terms.body).not.toContain("Apple");
+      expect(terms.body).toContain("sign in with Google or an email link");
     } finally {
       await app.close();
     }
