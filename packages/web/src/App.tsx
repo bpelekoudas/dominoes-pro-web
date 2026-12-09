@@ -1162,8 +1162,8 @@ function OpponentChip({
           </span>
           {pips != null ? <em className={`seat-pips${low ? " low" : ""}`}>{low ? `${pips} LOW HAND` : pips}</em> : null}
         </button>
-        {talk ? <TalkLine text={talk} /> : null}
       </div>
+      {talk ? <TalkLine text={talk} /> : null}
       {tokenFirst ? null : slot}
     </div>
   );
@@ -1195,6 +1195,7 @@ function SeatChip({
   const clock = useServerNow(view.serverNow);
   const live = useShownScore(player.id, player.score);
   return (
+    <>
     <div
       className={`seat-chip${player.isTurn ? " turn" : ""}${player.isYou ? " you" : ""}${player.bot ? " bot" : ""}${live.hot ? " win-hot" : ""}${forward ? " win-forward" : ""}`}
       data-account-bot={player.accountBot ? "true" : "false"}
@@ -1240,12 +1241,13 @@ function SeatChip({
         </span>
       </span>
       </button>
-      {talk ? <TalkLine text={talk} /> : null}
     </div>
+    {talk ? <TalkLine text={talk} /> : null}
+    </>
   );
 }
 
-/** One line, clipped to the badge. It never hangs over the chain. */
+/** A quip beside the badge, in the dark gutter. The score stays on the badge. */
 function TalkLine({ text }: { text: string }) {
   return (
     <p className={`talk-line${isReaction(text) ? " talk-reaction" : ""}`} data-talk="1">
@@ -1753,7 +1755,7 @@ function previewTalk(playerId: string): string | null {
   if (!feelSeatsRequested()) return null;
   const flag = new URLSearchParams(location.search).get("quip");
   if (!flag || (flag !== "all" && flag !== playerId)) return null;
-  return "UH-OH... that's gonna leave a mark.";
+  return "Boneyard called. They want their luck back.";
 }
 
 function handKey(view: PlayerView): string {
