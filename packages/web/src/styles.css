@@ -214,6 +214,9 @@ input {
   padding-top: max(12px, env(safe-area-inset-top));
 }
 .playbar {
+  position: relative;
+  z-index: 30;
+  isolation: isolate;
   display: flex;
   align-items: center;
   flex-wrap: nowrap;
@@ -361,21 +364,26 @@ input {
 /* West sits above the left hand, north in the top-right corner, both in the
    dark bar above the felt. East sits in the dark tray, below the right hand. */
 .corner-bar {
+  position: relative;
+  isolation: isolate;
   flex: none;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 6px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   padding: 0 2px 4px;
   background: #141414;
-  z-index: 6;
+  z-index: 20;
 }
 .opponent-chip {
   display: flex;
   align-items: flex-start;
-  gap: 2px;
+  gap: 8px;
   min-width: 0;
-  max-width: 78px;
+  max-width: 92px;
 }
 .opponent-chip[data-edge="top"] { margin-left: auto; }
 .opponent-chip .token-slot { flex: none; margin-top: 2px; }
@@ -387,8 +395,9 @@ input {
   left: auto;
   top: auto;
   right: auto;
-  width: max-content;
-  max-width: none;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
   margin: 0;
   padding: 2px 3px 3px;
   border-radius: 12px;
@@ -409,12 +418,25 @@ input {
 .stack-badge .seat-pips { position: static; transform: none; left: auto; right: auto; bottom: auto; margin-top: 1px; }
 .stack-badge .cpu-tag { display: none; }
 .stack-badge .talk-line {
-  left: 2px;
-  right: 2px;
+  position: static;
+  left: auto;
+  right: auto;
   top: auto;
-  bottom: 2px;
+  bottom: auto;
   transform: none;
-  max-height: 14px;
+  display: block;
+  width: auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-height: 16px;
+  margin-top: 2px;
+  white-space: nowrap;
+}
+.opponent-chip[data-edge="right"] .stack-badge .talk-line,
+.opponent-chip[data-edge="top"] .stack-badge .talk-line {
+  left: auto;
+  right: 0;
 }
 .hand-tray > .opponent-chip[data-edge="right"] {
   position: absolute;
@@ -423,7 +445,7 @@ input {
   z-index: 6;
 }
 .hand-tray:has(.opponent-chip[data-edge="right"]) .tray-notices {
-  padding-right: 72px;
+  padding-right: 104px;
   height: auto;
   min-height: 64px;
   max-height: none;
@@ -947,32 +969,36 @@ input {
   position: absolute;
   top: 0;
   left: 0;
-  transform-origin: top left;
+  transform-origin: 0 0;
+  will-change: transform;
   transition: none;
 }
 .table-scroll {
-  --camera-ease: 480ms;
+  --camera-ease: 400ms;
 }
 .board-tile.is-camera-hold { visibility: hidden; }
 .board-tile.is-relocating { visibility: hidden; }
-.table-scroll[data-camera="armed"][data-zoom="ease"] .board-scaler {
-  transition:
-    width var(--camera-ease) cubic-bezier(0.41, 0.19, 0.59, 0.81),
-    height var(--camera-ease) cubic-bezier(0.41, 0.19, 0.59, 0.81),
-    transform var(--camera-ease) cubic-bezier(0.41, 0.19, 0.59, 0.81);
-}
-.table-scroll[data-camera="armed"][data-zoom="ease"] .board-stage {
-  transition: transform var(--camera-ease) cubic-bezier(0.41, 0.19, 0.59, 0.81);
-}
-.table-scroll[data-camera="armed"][data-zoom="ease"] .board-tile {
-  transition:
-    left var(--camera-ease) cubic-bezier(0.41, 0.19, 0.59, 0.81),
-    top var(--camera-ease) cubic-bezier(0.41, 0.19, 0.59, 0.81),
-    width var(--camera-ease) cubic-bezier(0.41, 0.19, 0.59, 0.81),
-    height var(--camera-ease) cubic-bezier(0.41, 0.19, 0.59, 0.81);
-}
 .table-scroll[data-cam-user="drag"] .board-scaler,
-.table-scroll[data-cam-user="drag"] .board-stage {
+.table-scroll[data-cam-user="drag"] .board-stage,
+.table-scroll[data-glide="locked"] .board-scaler,
+.table-scroll[data-glide="locked"] .board-stage,
+.table-scroll[data-glide="locked"] .board-tile,
+.table-scroll[data-glide="locked"] .end-cap {
+  transition: none;
+}
+/* Hand end keeps the chain still. A transform ease here slides it off the felt and back. */
+.table-scroll[data-board-frozen="true"][data-camera="armed"][data-zoom="ease"] .board-scaler,
+.table-scroll[data-board-frozen="true"][data-camera="armed"][data-zoom="ease"] .board-stage,
+.table-scroll[data-board-frozen="true"][data-camera="armed"][data-zoom="ease"] .board-tile,
+.table-scroll[data-board-frozen="true"][data-camera="armed"][data-zoom="ease"] .end-cap {
+  transition: none;
+  animation: none;
+}
+/* Tiles share one camera. Moving each tile's box on its own opens a gap
+   between a double and the tile it joins, so only the picture eases. */
+.table-scroll[data-camera="armed"] .board-stage,
+.table-scroll[data-camera="armed"] .board-tile,
+.table-scroll[data-camera="armed"] .end-cap {
   transition: none;
 }
 .cam-edge {
@@ -1024,7 +1050,7 @@ input {
     0 0 22px 6px rgba(227, 30, 38, 0.9);
 }
 .end-cap {
-  z-index: 2;
+  z-index: 4;
   border: 0;
   background: transparent;
   padding: 0;
@@ -1044,7 +1070,10 @@ input {
 .actions { display: grid; gap: 8px; }
 .hand-tray {
   position: relative;
-  z-index: 3;
+  z-index: 20;
+  /* The draw pile is translucent. Without a group, that translucency
+     blends with the burst behind the tray and the pile lights up. */
+  isolation: isolate;
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -1160,7 +1189,9 @@ input {
   padding: 4px;
   border-radius: 12px;
   border: 1px solid rgba(239, 239, 239, 0.22);
-  background: rgba(0, 0, 0, 0.35);
+  /* Opaque match for 35% black over the tray. A translucent pile blends
+     with the burst behind the tray and the count lights up. */
+  background: #1b1b1b;
   color: var(--paper);
 }
 .bone-pile:disabled { opacity: 1; }
@@ -1282,13 +1313,29 @@ body.is-dragging .hand { touch-action: none; overflow: hidden; }
   background: var(--paper);
   color: var(--ink);
   border-radius: 7px;
-  display: flex;
-  flex-direction: column;
+  /* Grid, not a row flex. iPhone Safari painted a horizontal flex row backwards,
+     so the matching half sat on the outer end. Column 1 / row 1 is the `a` half
+     (left, or top), in document order, and direction stays left to right. */
+  direction: ltr;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) 2px minmax(0, 1fr);
   position: relative;
   overflow: hidden;
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.55);
 }
-.domino.horizontal { width: 84px; height: 42px; flex-direction: row; }
+.domino > .half:first-of-type { grid-area: 1 / 1; }
+.domino > .domino-split { grid-area: 2 / 1; }
+.domino > .half:last-of-type { grid-area: 3 / 1; }
+.domino.horizontal {
+  width: 84px;
+  height: 42px;
+  grid-template-columns: minmax(0, 1fr) 2px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+.domino.horizontal > .half:first-of-type { grid-area: 1 / 1; }
+.domino.horizontal > .domino-split { grid-area: 1 / 2; }
+.domino.horizontal > .half:last-of-type { grid-area: 1 / 3; }
 .hand-tile .domino {
   width: 100%;
   height: calc(var(--hand-tile, 44px) * 2);
@@ -1305,6 +1352,25 @@ body.is-dragging .hand { touch-action: none; overflow: hidden; }
   box-shadow: inset 0 0 0 1px rgba(239, 239, 239, 0.28);
 }
 .domino.spinner { box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.55); }
+/* One circle on the divider. 16% of the short side is a little under a pip
+   (20% of the half) so it stays off the inner row of a 6. The ring is inset. */
+.spinner-dot {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 2;
+  width: 16%;
+  height: 8%;
+  aspect-ratio: 1;
+  margin: 0;
+  padding: 0;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: var(--spinner-dot, #e31e26);
+  box-shadow: inset 0 0 0 1px var(--spinner-ring, #141414);
+}
+.domino.horizontal .spinner-dot { width: 8%; height: 16%; }
 .half {
   position: relative;
   flex: 1;
@@ -1315,17 +1381,20 @@ body.is-dragging .hand { touch-action: none; overflow: hidden; }
 }
 .half i {
   position: absolute;
-  /* Circle whose diameter is 0.20 of the half's width, on the board and in the hand. */
-  width: 20cqw;
-  height: 20cqw;
+  /* Circle whose diameter is 0.20 of the half's width, on the board and in the hand.
+     cqmin keeps the dot round when a half is not square, and aspect-ratio stops a
+     later rule from stretching it into a bar. */
+  width: 20cqmin;
+  height: 20cqmin;
+  aspect-ratio: 1;
   margin: 0;
   transform: translate(-50%, -50%);
   border-radius: 50%;
   background: var(--ink);
 }
-.domino-split { background: var(--red); }
+.domino-split { background: var(--red); width: 100%; height: 100%; }
 .domino.vertical .domino-split, .domino:not(.horizontal) .domino-split { height: 2px; }
-.domino.horizontal .domino-split { width: 2px; }
+.domino.horizontal .domino-split { width: 2px; height: 100%; }
 .share-actions { display: grid; gap: 8px; margin-top: 8px; }
 .share-actions .primary, .share-actions .secondary { width: 100%; }
 .landing {
@@ -1570,7 +1639,7 @@ body.is-dragging .hand { touch-action: none; overflow: hidden; }
 .timer-ring { position: absolute; inset: -4px; width: calc(100% + 8px); height: calc(100% + 8px); }
 .avatar { position: relative; }
 .timer-ring circle { fill: none; stroke: rgba(239, 239, 239, 0.25); stroke-width: 3; }
-.timer-arc { stroke: var(--gold) !important; stroke-dasharray: 100; stroke-linecap: round; transform: rotate(-90deg); transform-origin: 18px 18px; }
+.timer-arc { stroke: var(--gold) !important; stroke-dasharray: 100; stroke-linecap: round; transform: rotate(-90deg); transform-origin: center; transform-box: fill-box; }
 .turn-bar {
   position: relative;
   display: grid;
@@ -1945,6 +2014,50 @@ body.is-dragging .hand { touch-action: none; overflow: hidden; }
   transform: translateY(-50%);
 }
 
+.uhoh-blast-source {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 2px;
+  height: 2px;
+  opacity: 0;
+  pointer-events: none;
+}
+.uhoh-blast {
+  position: fixed;
+  z-index: 4;
+  margin: 0;
+  padding: 0;
+  pointer-events: none;
+  object-fit: cover;
+  background: transparent;
+  mix-blend-mode: screen;
+  /* Chrome otherwise keeps a <video> on its own overlay. A mostly black
+     frame, like tumble's letterbox, is then painted as an opaque disc: the
+     screen blend and the mask never run, and the curve covers the hand.
+     A no-op filter forces the frame into the page compositor. */
+  filter: contrast(1.001);
+  transform: translate(-50%, -50%);
+  -webkit-mask-image: radial-gradient(circle at center, #000 50%, transparent 62%);
+  mask-image: radial-gradient(circle at center, #000 50%, transparent 62%);
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: 100% 100%;
+  mask-size: 100% 100%;
+  animation: uhoh-blast-out 1.2s linear forwards;
+}
+@keyframes uhoh-blast-out {
+  0%, 78% { opacity: 1; }
+  100% { opacity: 0; }
+}
+/* Legend is 1.9s: the burst, a hold on the crest, then the clip's own fade.
+   The page fade only covers that last sliver, so the hold is not cut at 1.2s. */
+@keyframes uhoh-blast-long {
+  0%, 92% { opacity: 1; }
+  100% { opacity: 0; }
+}
 .uhoh-cracks,
 .uhoh-flash {
   position: fixed;
@@ -1998,7 +2111,7 @@ body.is-dragging .hand { touch-action: none; overflow: hidden; }
   justify-content: center;
   gap: 0.04em;
   font-family: "Bebas Neue", "Arial Narrow", Impact, sans-serif;
-  font-size: min(41.5vw, 250px);
+  font-size: var(--uhoh-size, min(41.5vw, 250px));
   line-height: 0.78;
   letter-spacing: 0.01em;
   white-space: nowrap;
@@ -2015,7 +2128,7 @@ body.is-dragging .hand { touch-action: none; overflow: hidden; }
 .uhoh-points {
   margin: 0;
   font-family: "Bebas Neue", "Arial Narrow", Impact, sans-serif;
-  font-size: min(24vw, 112px);
+  font-size: var(--uhoh-points, min(24vw, 112px));
   line-height: 0.9;
   color: #d5a336;
   text-shadow: 0 2px 0 rgba(0, 0, 0, 0.45), 0 0 16px rgba(213, 163, 54, 0.75);
@@ -2084,7 +2197,7 @@ body.is-dragging .hand { touch-action: none; overflow: hidden; }
   .control-token, .draw-flight { transition: none; animation: none; }
   .seat-notice { animation: none; opacity: 1; }
   .score-pop { opacity: 1; }
-  .uhoh-slam, .uhoh-cracks, .uhoh-flash { display: none; }
+  .uhoh-slam, .uhoh-cracks, .uhoh-flash, .uhoh-blast { display: none; }
   .table-scroll.shaking, .uhoh-preview.shaking, .fx-board.shaking { animation: none; }
   .uhoh-title { animation: uhoh-flash 900ms ease-out forwards; }
   .tier-up { animation: none; }
@@ -2911,6 +3024,18 @@ body:has(.store-screen) { overflow: hidden; height: 100dvh; }
   background: repeating-linear-gradient(135deg, #fff 0 8px, #e31e26 8px 16px);
 }
 [data-tile-skin="candy"] .domino:not(.face-down) .half i { background: #1a1a1a; }
+/* Center-dot ink. Fill reads against the face; the ring reads against the pips. */
+[data-tile-skin="ivory"] { --spinner-dot: #e31e26; --spinner-ring: #141414; }
+[data-tile-skin="wood"] { --spinner-dot: #ffffff; --spinner-ring: #1a1008; }
+[data-tile-skin="neon"] { --spinner-dot: #e31e26; --spinner-ring: #f4f4f4; }
+[data-tile-skin="marble"] { --spinner-dot: #d80000; --spinner-ring: #141414; }
+[data-tile-skin="charcoal"] { --spinner-dot: #ffffff; --spinner-ring: #141414; }
+[data-tile-skin="gold"] { --spinner-dot: #141414; --spinner-ring: #ffffff; }
+[data-tile-skin="sky"] { --spinner-dot: #141414; --spinner-ring: #ffffff; }
+[data-tile-skin="cherry"] { --spinner-dot: #141414; --spinner-ring: #ffffff; }
+[data-tile-skin="boss"] { --spinner-dot: #141414; --spinner-ring: #ffffff; }
+[data-tile-skin="ice"] { --spinner-dot: #e31e26; --spinner-ring: #141414; }
+[data-tile-skin="candy"] { --spinner-dot: #141414; --spinner-ring: #ffe14a; }
 
 .rail:not(.turn) .seat-chip.win-hot,
 .you-float .seat-chip.win-hot { opacity: 1; }
@@ -3483,11 +3608,11 @@ body:has(.store-screen) { overflow: hidden; height: 100dvh; }
   color: #fff6d8;
   text-shadow: 0 0 10px rgba(227, 30, 38, 0.85);
 }
-.felt-app[data-win-stage="call"] .board-tile { animation: chain-nudge calc(340ms * var(--motion)) ease-out both; }
-.felt-app[data-win-stage="call"] .board-tile:nth-child(2) { animation-delay: calc(40ms * var(--motion)); }
-.felt-app[data-win-stage="call"] .board-tile:nth-child(3) { animation-delay: calc(80ms * var(--motion)); }
-.felt-app[data-win-stage="call"] .board-tile:nth-child(4) { animation-delay: calc(120ms * var(--motion)); }
-.felt-app[data-win-stage="call"] .board-tile.last-move {
+.felt-app[data-win-stage="call"] .table-scroll:not([data-board-frozen="true"]) .board-tile { animation: chain-nudge calc(340ms * var(--motion)) ease-out both; }
+.felt-app[data-win-stage="call"] .table-scroll:not([data-board-frozen="true"]) .board-tile:nth-child(2) { animation-delay: calc(40ms * var(--motion)); }
+.felt-app[data-win-stage="call"] .table-scroll:not([data-board-frozen="true"]) .board-tile:nth-child(3) { animation-delay: calc(80ms * var(--motion)); }
+.felt-app[data-win-stage="call"] .table-scroll:not([data-board-frozen="true"]) .board-tile:nth-child(4) { animation-delay: calc(120ms * var(--motion)); }
+.felt-app[data-win-stage="call"] .table-scroll:not([data-board-frozen="true"]) .board-tile.last-move {
   filter: drop-shadow(0 0 10px rgba(213, 163, 54, 0.95));
   animation: feel-land calc(320ms * var(--motion)) cubic-bezier(0.2, 0.85, 0.2, 1);
 }
@@ -3520,18 +3645,18 @@ body:has(.store-screen) { overflow: hidden; height: 100dvh; }
   z-index: -1;
   pointer-events: none;
 }
-.felt-app[data-win-kind="game"] .board-tile {
+.felt-app[data-win-kind="game"] .table-scroll:not([data-board-frozen="true"]) .board-tile {
   animation: board-tip calc(780ms * var(--motion)) ease-in forwards;
   transform-origin: center bottom;
 }
-.felt-app[data-win-kind="game"] .board-tile:nth-child(2) { animation-delay: calc(70ms * var(--motion)); }
-.felt-app[data-win-kind="game"] .board-tile:nth-child(3) { animation-delay: calc(140ms * var(--motion)); }
-.felt-app[data-win-kind="game"] .board-tile:nth-child(4) { animation-delay: calc(210ms * var(--motion)); }
-.felt-app[data-win-kind="game"] .board-tile:nth-child(5) { animation-delay: calc(280ms * var(--motion)); }
-.felt-app[data-win-kind="game"] .board-tile:nth-child(6) { animation-delay: calc(350ms * var(--motion)); }
-.felt-app[data-win-kind="game"] .board-tile:nth-child(7) { animation-delay: calc(420ms * var(--motion)); }
-.felt-app[data-win-kind="game"] .board-tile:nth-child(8) { animation-delay: calc(490ms * var(--motion)); }
-.felt-app[data-win-kind="game"] .board-tile:nth-child(9) { animation-delay: calc(560ms * var(--motion)); }
+.felt-app[data-win-kind="game"] .table-scroll:not([data-board-frozen="true"]) .board-tile:nth-child(2) { animation-delay: calc(70ms * var(--motion)); }
+.felt-app[data-win-kind="game"] .table-scroll:not([data-board-frozen="true"]) .board-tile:nth-child(3) { animation-delay: calc(140ms * var(--motion)); }
+.felt-app[data-win-kind="game"] .table-scroll:not([data-board-frozen="true"]) .board-tile:nth-child(4) { animation-delay: calc(210ms * var(--motion)); }
+.felt-app[data-win-kind="game"] .table-scroll:not([data-board-frozen="true"]) .board-tile:nth-child(5) { animation-delay: calc(280ms * var(--motion)); }
+.felt-app[data-win-kind="game"] .table-scroll:not([data-board-frozen="true"]) .board-tile:nth-child(6) { animation-delay: calc(350ms * var(--motion)); }
+.felt-app[data-win-kind="game"] .table-scroll:not([data-board-frozen="true"]) .board-tile:nth-child(7) { animation-delay: calc(420ms * var(--motion)); }
+.felt-app[data-win-kind="game"] .table-scroll:not([data-board-frozen="true"]) .board-tile:nth-child(8) { animation-delay: calc(490ms * var(--motion)); }
+.felt-app[data-win-kind="game"] .table-scroll:not([data-board-frozen="true"]) .board-tile:nth-child(9) { animation-delay: calc(560ms * var(--motion)); }
 @keyframes board-tip {
   to { transform: rotate(76deg); }
 }
@@ -4204,9 +4329,45 @@ html[data-feel-cues~="lead-change"] .seat-chip[data-feel="score"] .chip-name { c
   .bug-entry .bug-short { display: none; }
   .bug-entry .bug-long { display: inline; }
 }
-@media (max-width: 430px) {
+@media (max-width: 440px) {
+  .playbar { min-width: 0; max-width: 100%; }
+  .play-id {
+    display: grid;
+    grid-template-columns: 16px minmax(0, auto);
+    grid-template-rows: auto auto;
+    column-gap: 4px;
+    row-gap: 0;
+    align-items: center;
+    align-content: center;
+  }
+  .play-id .play-mark { grid-column: 1; grid-row: 1 / span 2; }
+  .play-id .play-code { grid-column: 2; grid-row: 1; min-height: 22px; height: 22px; padding: 0 6px; }
+  .play-id .build-sha { grid-column: 2; grid-row: 2; }
+  .play-id > .series-line { display: none; }
+  .play-actions { min-width: 0; }
   .play-actions .icon-button { width: 34px; height: 34px; min-height: 34px; }
   .play-actions .play-signin { padding: 0 6px; font-size: 0.75rem; }
-  .play-actions .bug-entry { height: 32px; min-height: 32px; padding: 0 6px; }
-  .play-actions .profile-chip.compact { max-width: 64px; padding-right: 4px; }
+  .play-actions .bug-entry { height: 32px; min-height: 32px; padding: 0 6px; flex: none; }
+  .play-actions .profile-chip.compact {
+    max-width: 112px;
+    min-width: 0;
+    flex: 0 1 auto;
+    overflow: hidden;
+    padding-right: 6px;
+  }
+  .play-actions .profile-chip.compact .profile-copy,
+  .play-actions .profile-chip.compact .rank-line,
+  .play-actions .profile-chip.compact .rank-number {
+    min-width: 0;
+    overflow: hidden;
+  }
+  .play-actions .profile-chip.compact .rank-number { text-overflow: ellipsis; }
+  .you-float { flex: 0 1 auto; min-width: 0; }
+  .you-float .chip-meta .rank-line { display: none; }
+  .you-float .seat-chip { max-width: min(52vw, 176px); }
+  .tray-notices .seat-chip { max-width: min(52vw, 176px); }
+  .turn-bar { width: 44px; }
+  .your-turn { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .status-line { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .score-hint-toggle { flex: none; max-width: none; overflow: hidden; text-overflow: ellipsis; }
 }

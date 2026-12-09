@@ -1,24 +1,32 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import type { PlayerView } from "@uhoh/rules";
-import { layoutBoard, layoutOverlaps, PHONE_HEIGHT, PHONE_WIDTH, straightBox, TILE_SHORT, type BoardLayout, type LayoutBox, type LayoutLimits, type PlacedEnd } from "../../rules/src/layout.js";
-import { scoreDeltaLabel, scorePopupForPlay, scorePopupText } from "./feel/score-delta.js";
+import { PHONE_HEIGHT, PHONE_WIDTH, straightBox, TILE_SHORT, type BoardLayout, type LayoutBox, type LayoutLimits, type PlacedEnd } from "../../rules/src/layout.js";
+import { scoreDeltaLabel, scoreFloaterPoint, scorePopupForPlay } from "./feel/score-delta.js";
 import { shouldRefitFelt } from "./portrait-lock";
 import { motionMs } from "../../rules/src/motion.js";
 import { SCORE_FLY_MS, scorePopWindow } from "./feel/score-time.js";
 import {
   boardShift,
   CAMERA_EASE_MS,
+  TILE_SNAP_MS,
   cameraHoldStale,
   cameraSettlesOn,
+  cameraTransform,
+  poseAt,
+  chainHeldAtHandEnd,
+  type CameraPose,
   chainViewShift,
-  fitFrameScale,
+  clampGhostToFelt,
+  PINWHEEL_LONG_FRAC,
+  PINWHEEL_MARGIN,
+  safeRoom,
   frameInsets,
   settledHandCamera,
   nextFeltSize,
+  pictureFrom,
   renderedTileRect,
   tilesRelocating,
-  handOverPlacement,
   landedTileBox,
   zoneInsets,
   type AxisInsets,
@@ -27,7 +35,7 @@ import {
 import { handFit } from "./hand-fit.js";
 import { FeelRipple, useLiveFeel } from "./feel/live";
 import { scoreTier } from "./feel/ladder";
-import { bigMomentLevel, type BigMomentLevel } from "../../rules/src/moment.js";
+import { BIG_MOMENT_MS, bigMomentLevel, type BigMomentLevel } from "../../rules/src/moment.js";
 import { boardDuringOpponentFlight, departureBox, holdCameraForChain, OPPONENT_GLIDE_MS, shouldFlyOpponentTile, type SeatBox } from "./arrival.js";
 import { normalizeFx, type FxId } from "./fx.js";
 import { demoAward, MomentLayer } from "./moment.js";
@@ -39,9 +47,14 @@ import {
   GHOST_HEIGHT,
   GHOST_WIDTH,
 } from "./drop.js";
-import { faceRotation, PipHalf } from "./pips.js";
+import { faceRotation, PipHalf, SpinnerDot } from "./pips.js";
 
 const NO_SLOTS: Array<LayoutBox & { id: string }> = [];
+
+function sampleCamera(motion: { from: CameraPose; to: CameraPose; snapUntil: number }, now: number): CameraPose {
+  if (now <= motion.snapUntil) return motion.from;
+  return poseAt(motion.from, motion.to, Math.min(1, (now - motion.snapUntil) / CAMERA_EASE_MS));
+}
 
 export function Domino({
   a,
@@ -64,32 +77,11 @@ export function Domino({
           <PipHalf value={a} rotation={rotation} />
           <span className="domino-split" />
           <PipHalf value={b} rotation={rotation} />
+          {spinner ? <SpinnerDot /> : null}
         </>
       )}
     </span>
   );
-}
-
-function endPoints(plays: Array<{ endId: string; points: number }>, endId: string): string {
-  const found = plays.find((play) => play.endId === endId);
-  const points = found?.points ?? 0;
-  return points > 0 ? `+${points}` : "0";
-}
-
-function pictureFrom(board: PlayerView["board"], limits: LayoutLimits | null): BoardLayout | null {
-  if (!board?.center) return null;
-  try {
-    const picture = layoutBoard(board, limits ?? undefined);
-    if (!layoutOverlaps(picture)) return picture;
-    const plain = layoutBoard(board);
-    return layoutOverlaps(plain) ? picture : plain;
-  } catch {
-    try {
-      return layoutBoard(board);
-    } catch {
-      return null;
-    }
-  }
 }
 
 export function Table({
@@ -144,8 +136,54 @@ export function Table({
   const board = boardDuringOpponentFlight(frozenBoard.current, liveBoard, chainHeld.current);
   // The felt the chain should fold into, in design pixels, at the readable floor.
   const [limits, setLimits] = useState<LayoutLimits | null>(null);
-  const layout = useMemo(() => pictureFrom(board, limits), [board, limits, flightDone]);
-  const incoming = useMemo(() => pictureFrom(liveBoard, limits), [liveBoard, limits]);
+  const handKey = `${view.gameNumber}:${view.handNumber}`;
+  const handOver = view.phase === "between" || view.phase === "over";
+  const chainMemory = useRef<BoardLayout | null>(null);
+  const chainMemoryHand = useRef("");
+  const settledChain = useRef<BoardLayout | null>(null);
+  const settledKey = useRef("");
+  const turnBudget = useRef<{ scale: number; roomW: number; roomH: number } | null>(null);
+  const pinwheelRoom = useRef<{ roomW: number; roomH: number; openScale: number } | null>(null);
+  // Counts measure passes that set state before the browser paints. A resize
+  // can feed this effect its own update. Past a few passes that is a loop,
+  // and React unmounts the table (error 185).
+  const layoutPasses = useRef(0);
+  const [pinEpoch, setPinEpoch] = useState(0);
+  const boardKeyNow = board?.center
+    ? [board.center.tileId, ...(["west", "east", "north", "south"] as const).flatMap((arm) => board.arms[arm].map((tile) => tile.tileId))].join(",")
+    : "";
+  if (chainMemoryHand.current !== handKey) {
+    chainMemory.current = null;
+    settledChain.current = null;
+    settledKey.current = "";
+    turnBudget.current = null;
+    chainMemoryHand.current = handKey;
+  }
+  if (settledKey.current !== boardKeyNow) {
+    settledChain.current = chainMemory.current;
+    settledKey.current = boardKeyNow;
+  }
+  const computed = useMemo(
+    () => pictureFrom(board, limits, settledChain.current, turnBudget.current, pinwheelRoom.current ?? undefined),
+    [board, limits, flightDone, handKey, boardKeyNow, pinEpoch],
+  );
+  const incomingComputed = useMemo(
+    () => pictureFrom(liveBoard, limits, settledChain.current, turnBudget.current, pinwheelRoom.current ?? undefined),
+    [liveBoard, limits, handKey, boardKeyNow, pinEpoch],
+  );
+  if (computed) chainMemory.current = computed;
+  const chainRef = useRef<BoardLayout | null>(null);
+  const heldChain = useRef<BoardLayout | null>(null);
+  if (!handOver) {
+    chainRef.current = computed;
+    heldChain.current = null;
+  } else if (chainRef.current && !heldChain.current) {
+    // Latch once, from the board the play just made. A later fallback fold
+    // must not replace that chain under DOMINO!.
+    heldChain.current = chainHeldAtHandEnd(chainRef.current, incomingComputed ?? computed, true);
+  }
+  const layout = handOver && heldChain.current ? heldChain.current : computed;
+  const incoming = handOver && heldChain.current ? heldChain.current : incomingComputed;
   const frame = useMemo(() => {
     if (!layout && !liveBoard?.center) return null;
     // The stage stays centred on the spinner so a tile's place does not jump.
@@ -167,8 +205,30 @@ export function Table({
   const [nudge, setNudge] = useState({ x: 0, y: 0, zoom: 1 });
   const [userCam, setUserCam] = useState<"follow" | "drag">("follow");
   const [cameraArmed, setCameraArmed] = useState(false);
-  const shift = { x: pan.x + nudge.x, y: pan.y + nudge.y };
-  const shownScale = scale * nudge.zoom;
+  const [glideOn, setGlideOn] = useState(false);
+  const [pin, setPin] = useState<{ left: number; top: number } | null>(null);
+  const motionRef = useRef<{ from: CameraPose; to: CameraPose; snapUntil: number; hide: Set<string> } | null>(null);
+  const glideTimer = useRef(0);
+  const shownPose = useRef({ scale: 1, x: 0, y: 0 });
+  const scaleRef = useRef(scale);
+  const panRef = useRef(pan);
+  const frameRef = useRef(frame);
+  const liftRef = useRef(lift);
+  const pinRef = useRef(pin);
+  const handOverRef = useRef(handOver);
+  scaleRef.current = scale;
+  panRef.current = pan;
+  frameRef.current = frame;
+  liftRef.current = lift;
+  pinRef.current = pin;
+  handOverRef.current = handOver;
+  const feltRef = useRef<{ w: number; h: number } | null>(null);
+  const edgeRef = useRef<AxisInsets | null>(null);
+  const visual = motionRef.current ? sampleCamera(motionRef.current, performance.now()) : { scale, x: pan.x, y: pan.y };
+  const shownScale = visual.scale * nudge.zoom;
+  const shift = { x: visual.x + nudge.x, y: visual.y + nudge.y };
+  const gliding = glideOn && motionRef.current != null;
+  shownPose.current = { scale: visual.scale, x: visual.x, y: visual.y };
   const armOnce = useRef(false);
   const held = useRef<{ hand: string; scale: number } | null>(null);
   const feltLock = useRef<{ hand: string; w: number; h: number; table: string } | null>(null);
@@ -181,12 +241,11 @@ export function Table({
   const knownTiles = useRef<{ hand: string; ids: Set<string> }>({ hand: "", ids: new Set() });
   const [heldIds, setHeldIds] = useState<ReadonlySet<string>>(new Set());
   const frozen = useRef(false);
+  const handEndFit = useRef<"" | "gliding" | "ready">("");
   const seatHands = useRef(new Map<string, SeatBox>());
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const pinch = useRef<{ dist: number; zoom: number } | null>(null);
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null);
-  const handKey = `${view.gameNumber}:${view.handNumber}`;
-  const handOver = view.phase === "between" || view.phase === "over";
   const lastTileId = view.lastPlay?.tileId ?? null;
   const playableKey = view.legalPlays.map((play) => play.endId).sort().join(",");
 
@@ -196,28 +255,57 @@ export function Table({
 
   useLayoutEffect(() => {
     placedBoxes.current = new Map();
+    motionRef.current = null;
+    window.cancelAnimationFrame(glideTimer.current);
+    glideTimer.current = 0;
+    handEndFit.current = "";
+    setGlideOn(false);
     setRelocating(new Set());
     window.clearTimeout(relocateTimer.current);
   }, [handKey]);
 
   useLayoutEffect(() => {
     if (!layout) return;
+    if (handOver) {
+      setRelocating((current) => (current.size === 0 ? current : new Set()));
+      return;
+    }
     const hidden = tilesRelocating(placedBoxes.current, layout.tiles);
     placedBoxes.current = new Map(layout.tiles.map((tile) => [tile.tileId, { x: tile.x, y: tile.y, w: tile.w, h: tile.h }]));
     if (hidden.length === 0) return;
     setRelocating(new Set(hidden));
     window.clearTimeout(relocateTimer.current);
     relocateTimer.current = window.setTimeout(() => setRelocating(new Set()), CAMERA_EASE_MS);
-  }, [layout]);
+  }, [layout, handOver]);
 
   useLayoutEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport || !frame || !liveBoard?.center) return;
+    let measuredThisFrame = false;
     const measure = () => {
+      if (measuredThisFrame) return;
+      layoutPasses.current += 1;
+      if (layoutPasses.current > 8) {
+        window.requestAnimationFrame(() => { layoutPasses.current = 0; });
+        return;
+      }
+      measuredThisFrame = true;
+      window.requestAnimationFrame(() => {
+        measuredThisFrame = false;
+        layoutPasses.current = 0;
+      });
       const handsClear = handClearance(viewport);
       setClip((current) => (sameInsets(current, handsClear) ? current : handsClear));
-      // Hand over keeps the last scale. The sheet must not zoom the chain.
-      if (frozen.current && held.current?.hand === handKey) return;
+      // The overlay must not zoom the chain again once the last tile is inside
+      // the copper. Until that fit lands, the new tile is still on the old camera.
+      if (handOver && handEndFit.current !== "") {
+        frozen.current = handEndFit.current === "ready";
+        return;
+      }
+      if (!handOver && frozen.current && held.current?.hand === handKey) {
+        frozen.current = true;
+        return;
+      }
       let width = viewport.clientWidth;
       let height = viewport.clientHeight;
       if (width < 8 || height < 8) return;
@@ -239,6 +327,23 @@ export function Table({
       const screenWidth = column instanceof HTMLElement ? column.clientWidth : width;
       const felt = { w: width, h: height };
       const frameEdge = frameInsets(view.tableId, felt);
+      const openScale = (PINWHEEL_LONG_FRAC * Math.max(1, screenWidth)) / 72;
+      const fitEdge = {
+        left: Math.max(frameEdge.left, PINWHEEL_MARGIN),
+        right: Math.max(frameEdge.right, PINWHEEL_MARGIN),
+        top: Math.max(frameEdge.top, PINWHEEL_MARGIN),
+        bottom: Math.max(frameEdge.bottom, PINWHEEL_MARGIN),
+      };
+      const pinRoom = safeRoom(felt, fitEdge);
+      const nextPin = { roomW: pinRoom.w, roomH: pinRoom.h, openScale };
+      const prevPin = pinwheelRoom.current;
+      pinwheelRoom.current = nextPin;
+      if (!prevPin
+        || Math.abs(prevPin.roomW - nextPin.roomW) > 0.5
+        || Math.abs(prevPin.roomH - nextPin.roomH) > 0.5
+        || Math.abs(prevPin.openScale - nextPin.openScale) > 1e-3) {
+        setPinEpoch((value) => value + 1);
+      }
       const feltBox = viewport.getBoundingClientRect();
       const keepOuts = [...document.querySelectorAll<HTMLElement>(".edge-slivers")].map(
         (node) => {
@@ -256,6 +361,7 @@ export function Table({
       // picture zooms only when that turned chain no longer fits the frame.
       if (!liveBoard?.center) return;
       const previous = held.current?.hand === handKey ? held.current.scale : null;
+      feltRef.current = felt;
       const solved = settledHandCamera({
         board: liveBoard,
         felt,
@@ -264,32 +370,34 @@ export function Table({
         keepOuts,
         previous,
         heldLimits: limitHold.current?.hand === handKey ? limitHold.current.limits : null,
+        committed: chainMemory.current,
       });
-      // Badges jitter by a pixel and must not refold the snake. A zoom-out
-      // grows the design felt, and that growth is the one change that sticks.
-      const grew =
-        limitHold.current?.hand === handKey &&
-        (solved.limits.width > limitHold.current.limits.width + 4 ||
-          solved.limits.height > limitHold.current.limits.height + 4);
-      // A badge or a longer side hand can pull the turn in. A one-pixel
-      // jitter must not. Eight design pixels is about one pip at phone size.
-      const tighter =
-        limitHold.current?.hand === handKey &&
-        (solved.limits.width < limitHold.current.limits.width - 8 ||
-          solved.limits.height < limitHold.current.limits.height - 8);
-      if (!limitHold.current || limitHold.current.hand !== handKey || grew || tighter || resized) {
+      edgeRef.current = solved.edge;
+      // The readable fold already keeps the previous limits when a new
+      // rectangle would not make the tiles larger. Adopt that choice.
+      if (!limitHold.current || limitHold.current.hand !== handKey || resized) {
+        limitHold.current = { hand: handKey, limits: solved.limits };
+      } else if (
+        Math.abs(limitHold.current.limits.width - solved.limits.width) > 1
+        || Math.abs(limitHold.current.limits.height - solved.limits.height) > 1
+      ) {
         limitHold.current = { hand: handKey, limits: solved.limits };
       }
       const handLimits = limitHold.current.limits;
       // pictureFrom can fall back to a larger fold when the limited one
       // overlaps. The scale has to fit the chain that will actually be painted.
-      const picture = pictureFrom(liveBoard, handLimits) ?? solved.layout;
-      const drawn = [...picture.tiles, ...picture.ends];
+      const roomNow = safeRoom(felt, solved.edge);
+      const budgetNow = turnBudget.current ?? {
+        scale: previous ?? solved.scale,
+        roomW: roomNow.w,
+        roomH: roomNow.h,
+      };
+      const picture = pictureFrom(liveBoard, handLimits, settledChain.current, budgetNow, pinwheelRoom.current ?? undefined) ?? solved.layout;
+      // The camera fits and centres the placed tiles. Drop targets stay put
+      // but they are not part of the picture the board scales to.
+      const drawn = picture.tiles;
       const frameShift = boardShift(solved.edge);
-      const zoom = Math.min(
-        solved.scale,
-        fitFrameScale({ tiles: drawn, felt, screenWidth, frame: solved.edge, previous }),
-      );
+      const zoom = solved.scale;
       const centered = chainViewShift(drawn, zoom);
       const nextShift = {
         x: centered.x + frameShift.x + solved.nudge.x,
@@ -310,7 +418,8 @@ export function Table({
       // the camera only after the glide lands. The chain on the felt stays
       // the previous one until that ease finishes, so it never draws on the hands.
       if (
-        holdCameraForChain({
+        !handOver
+        && holdCameraForChain({
           chainHeld: chainHeld.current,
           flightHold: flightHold.current,
           liveSeq: view.lastPlay?.seq ?? -1,
@@ -344,8 +453,10 @@ export function Table({
           shiftDelta,
         })
       ) {
+        if (handOver) handEndFit.current = "ready";
         return;
       }
+      const previousShift = anchorHold.current?.hand === handKey ? anchorHold.current.shift : null;
       anchorHold.current = { hand: handKey, shift: nextShift };
       settledTiles.current = { hand: handKey, ids: tileIds };
       const shift = nextShift;
@@ -359,10 +470,68 @@ export function Table({
       viewport.dataset.playRight = solved.edge.right.toFixed(0);
       viewport.dataset.cameraSettling = "false";
       viewport.dataset.zoom = "ease";
+      const prevScale = held.current?.hand === handKey ? held.current.scale : null;
+      const cameraMoves =
+        prevScale == null
+        || Math.abs(prevScale - zoom) > 0.01
+        || previousShift == null
+        || Math.abs(previousShift.x - shift.x) > 1
+        || Math.abs(previousShift.y - shift.y) > 1;
+      const feltNow = { w: width, h: height };
+      const shown = shownPose.current;
+      const glideThis = cameraMoves && prevScale != null && previousShift && shown.scale > 0.05 && !prefersReducedMotion();
+      if (glideThis) {
+        const hide = new Set<string>();
+        for (const tile of picture.tiles) {
+          const start = renderedTileRect(feltNow, tile, shown.scale, { x: shown.x, y: shown.y });
+          const past = Math.max(
+            solved.edge.left - start.left,
+            solved.edge.top - start.top,
+            start.right - (feltNow.w - solved.edge.right),
+            start.bottom - (feltNow.h - solved.edge.bottom),
+          );
+          if (past > 0.6) hide.add(tile.tileId);
+        }
+        const now = performance.now();
+        const from = motionRef.current ? sampleCamera(motionRef.current, now) : { scale: shown.scale, x: shown.x, y: shown.y };
+        motionRef.current = { from, to: { scale: zoom, x: shift.x, y: shift.y }, snapUntil: now + TILE_SNAP_MS, hide };
+        const step = (frameNow: number) => {
+          const motion = motionRef.current;
+          const node = stageRef.current;
+          const box = frameRef.current;
+          if (!motion || !node || !box) {
+            glideTimer.current = 0;
+            return;
+          }
+          const pose = sampleCamera(motion, frameNow);
+          node.style.transform = pinRef.current
+            ? `scale(${pose.scale})`
+            : cameraTransform(pose, box, liftRef.current);
+          shownPose.current = pose;
+          if (frameNow < motion.snapUntil + CAMERA_EASE_MS) {
+            glideTimer.current = window.requestAnimationFrame(step);
+            return;
+          }
+          motionRef.current = null;
+          glideTimer.current = 0;
+          shownPose.current = motion.to;
+          setScale(motion.to.scale);
+          setPan({ x: motion.to.x, y: motion.to.y });
+          setGlideOn(false);
+          if (handOverRef.current) handEndFit.current = "ready";
+        };
+        window.cancelAnimationFrame(glideTimer.current);
+        glideTimer.current = window.requestAnimationFrame(step);
+        setGlideOn(true);
+        if (handOver) handEndFit.current = "gliding";
+      } else {
+        if (handOver) handEndFit.current = "ready";
+        setScale((current) => (Math.abs(current - zoom) < 0.01 ? current : zoom));
+        setPan((current) => (Math.abs(current.x - shift.x) < 1 && Math.abs(current.y - shift.y) < 1 ? current : shift));
+      }
       held.current = { hand: handKey, scale: zoom };
+      turnBudget.current = { scale: zoom, roomW: roomNow.w, roomH: roomNow.h };
       frozen.current = handOver;
-      setScale((current) => (Math.abs(current - zoom) < 0.01 ? current : zoom));
-      setPan((current) => (Math.abs(current.x - shift.x) < 1 && Math.abs(current.y - shift.y) < 1 ? current : shift));
       setCamMode("fit");
       setOffscreen((current) =>
         current.top || current.right || current.bottom || current.left
@@ -375,13 +544,24 @@ export function Table({
       }
     };
     measure();
-    const observer = new ResizeObserver(measure);
+    let measureFrame = 0;
+    const schedule = () => {
+      if (measureFrame) return;
+      measureFrame = window.requestAnimationFrame(() => {
+        measureFrame = 0;
+        measure();
+      });
+    };
+    const observer = new ResizeObserver(schedule);
     observer.observe(viewport);
     const app = viewport.closest(".felt-app");
     app?.querySelectorAll(".playbar, .hand-tray, .edge-top, .edge-badge, .edge-slivers, .token-slot, .seat-pips, .talk-line").forEach((node) => {
       observer.observe(node);
     });
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      window.cancelAnimationFrame(measureFrame);
+    };
   }, [layout, frame, handOver, handKey, lastTileId, playableKey, overview, punch, view.tableId, view.lastPlay?.seq, flightDone]);
 
   useLayoutEffect(() => {
@@ -401,40 +581,44 @@ export function Table({
   useLayoutEffect(() => {
     const root = document.documentElement;
     const viewport = viewportRef.current;
-    if (!handOver || !viewport || !frame) {
-      setLift((current) => (current === 0 ? current : 0));
-      root.style.removeProperty("--hand-sheet-max");
+    if (!handOver || !viewport || handEndFit.current !== "ready" || glideOn) {
+      if (!handOver) {
+        setLift((current) => (current === 0 ? current : 0));
+        setPin((current) => (current == null ? current : null));
+        root.style.removeProperty("--hand-sheet-max");
+      }
       return;
     }
-    const measure = () => {
-      const felt = viewport.getBoundingClientRect();
-      const sheet = document.querySelector(".hand-summary-sheet");
-      let sheetTop: number | null = null;
-      if (sheet) sheetTop = sheet.getBoundingClientRect().top;
-      const last = lastTileId && layout ? layout.tiles.find((tile) => tile.tileId === lastTileId) : undefined;
-      const local = last ? place(last, frame) : null;
-      const placement = handOverPlacement({
-        feltTop: felt.top,
-        feltHeight: felt.height,
-        sheetTop,
-        chainHeight: frame.h * scale,
-        lastTile: local ? { top: local.top * scale, height: local.height * scale } : null,
-      });
-      const next = Math.round(placement.lift);
-      setLift((current) => (current === next ? current : next));
-      if (placement.sheetTop == null) root.style.removeProperty("--hand-sheet-max");
-      else root.style.setProperty("--hand-sheet-max", `${Math.max(120, Math.round(window.innerHeight - placement.sheetTop))}px`);
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(viewport);
-      const sheet = document.querySelector(".hand-summary-sheet");
-    if (sheet) observer.observe(sheet);
-    return () => {
-      observer.disconnect();
-      root.style.removeProperty("--hand-sheet-max");
-    };
-  }, [handOver, frame, scale, layout, lastTileId]);
+    // The clip-path on the felt is a containing block, so a fixed scaler
+    // inside it moves when the reveal resizes the table. Lift the picture
+    // onto the body at the rect the player is already looking at.
+    window.cancelAnimationFrame(glideTimer.current);
+    glideTimer.current = 0;
+    motionRef.current = null;
+    const stage = stageRef.current;
+    const matrix = new DOMMatrix(getComputedStyle(stage ?? viewport).transform);
+    const seen = Math.abs(matrix.a) > 0.05 ? Math.abs(matrix.a) : null;
+    if (seen != null) {
+      held.current = { hand: handKey, scale: seen };
+      setScale((current) => (Math.abs(current - seen) < 0.001 ? current : seen));
+    }
+    if (stage) {
+      const rect = stage.getBoundingClientRect();
+      if (rect.width > 2 && rect.height > 2) setPin({ left: rect.left, top: rect.top });
+    }
+    setLift(0);
+    root.style.removeProperty("--hand-sheet-max");
+  }, [handOver, handKey, glideOn]);
+
+  useLayoutEffect(() => {
+    const node = stageRef.current;
+    const box = frameRef.current;
+    if (!node || !box) return;
+    const motion = motionRef.current;
+    const pose = motion ? sampleCamera(motion, performance.now()) : { scale: scaleRef.current, x: panRef.current.x, y: panRef.current.y };
+    node.style.transform = pinRef.current ? `scale(${pose.scale})` : cameraTransform(pose, box, liftRef.current);
+    if (!motion) shownPose.current = pose;
+  });
 
   const focusTile = dragTileId ?? selectedTile;
   const focusPlays = focusTile ? view.legalPlays.filter((play) => play.tileId === focusTile) : [];
@@ -465,17 +649,35 @@ export function Table({
   const { moment, dismissMoment } = useBigMoment(view.lastPlay, view.players, replayToken);
   const [shake, setShake] = useState<BigMomentLevel | null>(null);
   const [slamming, setSlamming] = useState(false);
-  const landed = useTileCenter(viewportRef, layout, frame, shownScale, shift.x, shift.y + lift, lastTileId);
-  const endsAt = useEndCenter(viewportRef, layout, frame, shownScale, shift.x, shift.y + lift, (pop?.awarded ?? 0) >= 10);
-  // Keep the state object. A fresh literal would restart the shatter on every render.
-  const anchor = moment && landed && moment.tileId === lastTileId ? landed : null;
-  const popFrom = endsAt ?? landed;
-  const livePopup = scorePopupText(view.lastPlay?.awarded ?? 0);
+  // Follow the scoring tile, not whichever tile landed last. A later play
+  // used to drop the anchor and unmount the moment before the word faded in.
+  const hitId = moment?.tileId ?? lastTileId;
+  const landed = useTileCenter(viewportRef, layout, frame, shownScale, shift.x, shift.y + lift, hitId);
+  const heldAnchor = useRef<{ id: string; box: { x: number; y: number; w: number; h: number } } | null>(null);
+  if (!moment) heldAnchor.current = null;
+  else if (moment.tileId && landed && hitId === moment.tileId) heldAnchor.current = { id: moment.tileId, box: landed };
+  const anchor = !moment
+    ? null
+    : moment.tileId
+      ? landed && hitId === moment.tileId
+        ? landed
+        : heldAnchor.current?.id === moment.tileId
+          ? heldAnchor.current.box
+          : null
+      : landed;
   const popup = scorePopupForPlay(view.lastPlay, pop);
-  const popAt =
-    popup && pop && popFrom && pop.tileId === lastTileId
-      ? { left: popFrom.x, top: popFrom.y - 48, place: "above" as const }
-      : null;
+  const tray = typeof document === "undefined" ? null : document.querySelector(".hand-tray");
+  const trayRect = tray?.getBoundingClientRect();
+  const youName = typeof document === "undefined" ? null : document.querySelector(".you-float .chip-name")?.getBoundingClientRect();
+  const popped = popup && pop && trayRect && trayRect.width > 1
+    ? scoreFloaterPoint({
+        aim: { left: trayRect.left + Math.min(96, trayRect.width / 2), top: trayRect.top + 10 },
+        name: youName && youName.width > 2 ? youName : null,
+        width: pop.awarded >= 20 ? 110 : 72,
+        height: pop.awarded >= 20 ? 52 : 36,
+      })
+    : null;
+  const popAt = popped ? { ...popped, place: "above" as const } : null;
   const placed = moment?.tileId ? layout?.tiles.find((tile) => tile.tileId === moment.tileId) : undefined;
 
   function onCamDown(event: ReactPointerEvent<HTMLDivElement>) {
@@ -497,6 +699,10 @@ export function Table({
     <div
       className={`table-scroll${dropLead ? " drop-ready" : ""}${shake ? " shaking" : ""}${handOver && lastTileId ? " hand-over" : ""}`}
       data-last-tile={lastTileId ?? ""}
+      data-moment={moment?.key ?? ""}
+      data-live-award={view.lastPlay?.awarded ?? ""}
+      data-moment-tile={moment?.tileId ?? ""}
+      data-anchor={anchor ? "yes" : "no"}
       data-shake={shake ?? "off"}
       ref={viewportRef}
       data-open-total={view.openTotal}
@@ -519,6 +725,7 @@ export function Table({
       data-win-board="true"
       data-camera={cameraArmed ? "armed" : "hold"}
       data-zoom="ease"
+      data-glide={glideOn ? "locked" : "free"}
       data-drop-ready={dropLead ? "true" : "false"}
       style={tableArt ? { backgroundImage: `url(${tableArt})` } : undefined}
     >
@@ -529,28 +736,35 @@ export function Table({
       {layout && frame ? (
         <div
           className="board-clip"
-          style={{ clipPath: `inset(${clip.top}px ${clip.right}px ${clip.bottom}px ${clip.left}px)` }}
+          style={pin ? undefined : { clipPath: `inset(${Math.max(clip.top, edgeRef.current?.top ?? 0)}px ${Math.max(clip.right, edgeRef.current?.right ?? 0)}px ${Math.max(clip.bottom, edgeRef.current?.bottom ?? 0)}px ${Math.max(clip.left, edgeRef.current?.left ?? 0)}px)` }}
         >
         <div
           className="board-scaler"
-          style={{
-            width: frame.w * shownScale,
-            height: frame.h * shownScale,
-            transform: `translate(${shift.x - (frame.w * shownScale) / 2}px, ${shift.y + lift - (frame.h * shownScale) / 2}px)`,
-          }}
+          data-pinned={pin ? "true" : "false"}
+          style={pin ? {
+            position: "fixed",
+            left: pin.left,
+            top: pin.top,
+            margin: 0,
+            zIndex: 2,
+            width: frame.w,
+            height: frame.h,
+            transform: "none",
+          } : undefined}
         >
           <div
             className="board-stage"
             ref={stageRef}
-            style={{ width: frame.w, height: frame.h, transform: `scale(${shownScale})` }}
+            style={{ width: frame.w, height: frame.h }}
           >
             {layout.tiles.map((tile) => (
               <div
                 key={tile.tileId}
-                className={`board-tile${tile.tileId === lastTileId ? " last-move" : ""}${heldIds.has(tile.tileId) ? " is-camera-hold" : ""}${relocating.has(tile.tileId) ? " is-relocating" : ""}${concealed === tile.tileId ? " is-arriving" : ""}${slamming && !handOver && tile.tileId === moment?.tileId ? " is-slamming" : ""}`}
+                className={`board-tile${tile.tileId === lastTileId ? " last-move" : ""}${heldIds.has(tile.tileId) ? " is-camera-hold" : ""}${!handOver && (relocating.has(tile.tileId) || (gliding && motionRef.current?.hide.has(tile.tileId)) || tileCrossesInset(tile, shownScale, shift, feltRef.current, edgeRef.current)) ? " is-relocating" : ""}${concealed === tile.tileId ? " is-arriving" : ""}${slamming && !handOver && tile.tileId === moment?.tileId ? " is-slamming" : ""}`}
                 data-feel={tile.tileId === lastTileId ? feel.tier : undefined}
                 style={place(tile, frame)}
                 data-board-tile={tile.tileId}
+                data-cross={tile.spinner ? (liveBoard.spinnerOpen ? "open" : "closed") : undefined}
               >
                 <Domino a={tile.a} b={tile.b} orientation={tile.orientation} spinner={tile.spinner} />
               </div>
@@ -569,7 +783,7 @@ export function Table({
                   onClick={() => chooseEnd(end.id)}
                   aria-label={`Open ${end.id} end, match ${end.match}`}
                 >
-                  {showScores && hot ? <em className="end-points">{endPoints(focusPlays, end.id)}</em> : null}
+                  {/* The open-end total stays in the tray. A number here sits on the felt. */}
                 </button>
               );
             })}
@@ -577,7 +791,7 @@ export function Table({
         </div>
         </div>
       ) : null}
-      {moment && anchor && livePopup && livePopup === scorePopupText(moment.awarded) ? (
+      {moment && anchor ? (
         <MomentLayer
           token={moment.key}
           awarded={moment.awarded}
@@ -595,18 +809,29 @@ export function Table({
           onPhase={(phase) => setSlamming(phase === "impact" && !prefersReducedMotion())}
           onDone={() => {
             setSlamming(false);
-            dismissMoment();
+            dismissMoment(moment.key);
           }}
         />
       ) : null}
       {slots.map((slot) => {
         const face = ghostFaces.get(slot.id) ?? null;
+        const viewport = viewportRef.current;
+        const felt = viewport?.getBoundingClientRect();
+        const inset = (name: string) => Number(viewport?.dataset[name] ?? 8);
+        const placed = felt
+          ? clampGhostToFelt(slot, {
+            left: felt.left + inset("playLeft"),
+            top: felt.top + inset("playTop"),
+            right: felt.right - inset("playRight"),
+            bottom: felt.bottom - inset("playBottom"),
+          })
+          : slot;
         return createPortal(
           <div
             key={slot.id}
             className="ghost-slot"
             data-end-id={slot.id}
-            style={{ left: slot.left, top: slot.top, width: slot.width, height: slot.height }}
+            style={{ left: placed.left, top: placed.top, width: placed.width, height: placed.height }}
           >
             {face ? <Domino a={face.a} b={face.b} orientation={face.orientation} /> : null}
           </div>,
@@ -732,42 +957,60 @@ function Arrival({
       settledRef.current();
     };
     const destination = (): SeatBox | null => {
+      const placed = layoutRef.current?.tiles.find((item) => item.tileId === tileId);
+      const live = placed ? projectTile(placed) : null;
+      if (live && live.width > 2) return live;
       const aimed = aimRef.current.current;
       if (aimed && aimed.width > 2 && aimed.height > 2) return aimed;
-      const placed = layoutRef.current?.tiles.find((item) => item.tileId === tileId);
-      return placed ? projectTile(placed) : null;
+      return null;
+    };
+    const insideFelt = (box: SeatBox): boolean => {
+      const viewport = document.querySelector<HTMLElement>(".table-scroll");
+      if (!viewport) return true;
+      const felt = viewport.getBoundingClientRect();
+      const inset = (name: string) => Number(viewport.dataset[name] ?? 8);
+      return box.left >= felt.left + inset("playLeft") - 0.6
+        && box.top >= felt.top + inset("playTop") - 0.6
+        && box.left + box.width <= felt.right - inset("playRight") + 0.6
+        && box.top + box.height <= felt.bottom - inset("playBottom") + 0.6;
     };
     const start = () => {
-      const origin = from ?? liveHandBox(playerId);
-      const to = destination();
-      if (!origin || !to) return false;
       const placed = layoutRef.current?.tiles.find((item) => item.tileId === tileId);
+      const live = placed ? projectTile(placed) : null;
       tile = document.querySelector<HTMLElement>(`[data-board-tile="${CSS.escape(tileId)}"]`);
       tile?.classList.add("is-arriving");
-      setFace(
-        placed
-          ? { a: placed.a, b: placed.b, orientation: placed.orientation }
-          : { a: 0, b: 0, orientation: to.width >= to.height ? "horizontal" : "vertical" },
-      );
-      setBox(origin);
-      timer = window.setTimeout(() => {
-        if (cancelled) return;
-        const parked = destination() ?? to;
-        setBox(parked);
-        // The glide has landed. The camera may ease, and the chain on the
-        // felt updates underneath the parked tile.
+      // A copy parked at the future camera sits a tile-length off the chain
+      // and stays there. The tile has to be the chain's own tile.
+      if (!live || !insideFelt(live)) {
+        setBox(null);
         releaseCamera();
         endRef.current();
         parkTimer = window.setTimeout(() => {
           tile?.classList.remove("is-arriving");
-          if (!cancelled) setBox(null);
           settledRef.current();
-        }, CAMERA_EASE_MS);
+        }, 32);
+        return true;
+      }
+      const origin = from ?? liveHandBox(playerId);
+      if (!origin) return false;
+      setFace(
+        placed
+          ? { a: placed.a, b: placed.b, orientation: placed.orientation }
+          : { a: 0, b: 0, orientation: live.width >= live.height ? "horizontal" : "vertical" },
+      );
+      setBox(origin);
+      timer = window.setTimeout(() => {
+        if (cancelled) return;
+        tile?.classList.remove("is-arriving");
+        setBox(null);
+        releaseCamera();
+        endRef.current();
+        settledRef.current();
       }, OPPONENT_GLIDE_MS);
       frameId = window.requestAnimationFrame(() => {
         frameId = window.requestAnimationFrame(() => {
           if (cancelled) return;
-          const next = destination();
+          const next = projectTile(placed!);
           if (!next) return;
           setBox({ left: next.left, top: next.top, width: next.width, height: next.height });
         });
@@ -872,6 +1115,18 @@ interface ScreenBox {
   height: number;
 }
 
+function sameScreenBoxes(current: ScreenBox[], next: ScreenBox[]): boolean {
+  if (current.length !== next.length) return false;
+  return current.every((box, index) => {
+    const other = next[index];
+    return box.id === other.id
+      && Math.abs(box.left - other.left) < 0.5
+      && Math.abs(box.top - other.top) < 0.5
+      && Math.abs(box.width - other.width) < 0.5
+      && Math.abs(box.height - other.height) < 0.5;
+  });
+}
+
 function useScreenBoxes(
   stageRef: { current: HTMLDivElement | null },
   fit: LayoutBox | null,
@@ -879,16 +1134,18 @@ function useScreenBoxes(
   boxes: Array<LayoutBox & { id: string }>,
 ): ScreenBox[] {
   const [placed, setPlaced] = useState<ScreenBox[]>([]);
+  const boxesRef = useRef(boxes);
+  boxesRef.current = boxes;
+  // The array is a new object whenever the parent renders. The key is the
+  // content, so a fresh array of the same slots does not schedule another pass.
   const key = boxes.map((box) => `${box.id}:${box.x}:${box.y}:${box.w}:${box.h}`).join("|");
   useLayoutEffect(() => {
     const stage = stageRef.current;
-    if (!stage || !fit || boxes.length === 0) {
-      setPlaced([]);
-      return;
-    }
-    const origin = stage.getBoundingClientRect();
-    setPlaced(
-      boxes.map((box) => {
+    const slots = boxesRef.current;
+    setPlaced((current) => {
+      if (!stage || !fit || slots.length === 0) return current.length === 0 ? current : [];
+      const origin = stage.getBoundingClientRect();
+      const next = slots.map((box) => {
         const local = place(box, fit);
         return {
           id: box.id,
@@ -897,9 +1154,10 @@ function useScreenBoxes(
           width: local.width * scale,
           height: local.height * scale,
         };
-      }),
-    );
-  }, [stageRef, fit, scale, key, boxes]);
+      });
+      return sameScreenBoxes(current, next) ? current : next;
+    });
+  }, [stageRef, fit, scale, key]);
   return placed;
 }
 
@@ -909,26 +1167,35 @@ function useBigMoment(
   replayToken: number,
 ): {
   moment: { key: string; awarded: number; tileId: string | null; effect: FxId } | null;
-  dismissMoment: () => void;
+  dismissMoment: (key?: string) => void;
 } {
   const liveKey =
     lastPlay && bigMomentLevel(lastPlay.awarded) ? `play-${lastPlay.seq}:${lastPlay.awarded}` : "";
-  const skip = useRef(liveKey);
-  const playersRef = useRef(players);
-  playersRef.current = players;
+  // Empty on purpose. Seeding this with the first liveKey skips a 20 that is
+  // already on the table when the felt mounts.
+  const skip = useRef("");
   const [moment, setMoment] = useState<{ key: string; awarded: number; tileId: string | null; effect: FxId } | null>(null);
-  if (moment && moment.key.startsWith("play-") && moment.key !== liveKey) setMoment(null);
-  const dismiss = () => setMoment(null);
-  useEffect(() => {
-    if (liveKey === skip.current) return;
+  const dismiss = (key?: string) => {
+    setMoment((prev) => {
+      if (!prev) return null;
+      if (key && prev.key !== key) return prev;
+      return null;
+    });
+  };
+  // Start before paint. A later small play does not clear it. The timer
+  // does, and the same play does not start again.
+  useLayoutEffect(() => {
+    if (!liveKey || !lastPlay || liveKey === skip.current) return;
     skip.current = liveKey;
-    if (!liveKey || !lastPlay) {
-      setMoment((prev) => (prev && prev.key.startsWith("play-") ? null : prev));
-      return;
-    }
-    const scorer = playersRef.current.find((player) => player.id === lastPlay.playerId);
+    const scorer = players.find((player) => player.id === lastPlay.playerId);
     setMoment({ key: liveKey, awarded: lastPlay.awarded, tileId: lastPlay.tileId, effect: normalizeFx(scorer?.effectId) });
-  }, [liveKey, lastPlay]);
+  }, [liveKey, lastPlay, players]);
+  useEffect(() => {
+    if (!moment) return;
+    const key = moment.key;
+    const timer = window.setTimeout(() => dismiss(key), BIG_MOMENT_MS);
+    return () => window.clearTimeout(timer);
+  }, [moment?.key]);
   const tileRef = useRef(lastPlay?.tileId ?? null);
   tileRef.current = lastPlay?.tileId ?? null;
   useEffect(() => {
@@ -1104,8 +1371,24 @@ function FlyingScore({
 }) {
   const [spot, setSpot] = useState(at);
   const [fly, setFly] = useState(false);
+  const popRef = useRef<HTMLParagraphElement>(null);
   useLayoutEffect(() => {
-    setSpot(at);
+    const sizeOf = () => {
+      const measured = popRef.current?.getBoundingClientRect();
+      if (measured && measured.width > 2) return { width: measured.width, height: measured.height };
+      return { width: pop.awarded >= 20 ? 110 : 72, height: pop.awarded >= 20 ? 52 : 36 };
+    };
+    const clearOf = (aim: { left: number; top: number }, name: DOMRect | null | undefined) => {
+      const size = sizeOf();
+      return scoreFloaterPoint({
+        aim,
+        name: name && name.width > 2 ? name : null,
+        width: size.width,
+        height: size.height,
+      });
+    };
+    const you = document.querySelector(".you-float .chip-name")?.getBoundingClientRect() ?? null;
+    setSpot({ ...at, ...clearOf(at, you) });
     setFly(false);
     let frame = 0;
     const wait = scorePopWindow(pop.awarded).fly;
@@ -1113,9 +1396,11 @@ function FlyingScore({
       const chip = document.querySelector<HTMLElement>(`[data-win-score="${CSS.escape(pop.playerId)}"]`);
       const rect = chip?.getBoundingClientRect();
       if (!rect || rect.width < 1) return;
+      const name = chip.closest(".seat-chip")?.querySelector(".chip-name")?.getBoundingClientRect() ?? null;
       frame = window.requestAnimationFrame(() => {
+        const point = clearOf({ left: rect.left + rect.width / 2, top: rect.top + rect.height / 2 }, name);
         setFly(true);
-        setSpot({ left: rect.left + rect.width / 2, top: rect.top + rect.height / 2, place: "above" });
+        setSpot({ left: point.left, top: point.top, place: "above" });
       });
     }, wait);
     return () => {
@@ -1125,6 +1410,7 @@ function FlyingScore({
   }, [pop.seq, pop.awarded, pop.playerId, at.left, at.top, at.place]);
   return createPortal(
     <p
+      ref={popRef}
       className="score-pop"
       style={{ left: spot.left, top: spot.top, transitionDuration: fly ? `${SCORE_FLY_MS}ms` : "0ms" }}
       data-awarded={pop.awarded}
@@ -1136,6 +1422,23 @@ function FlyingScore({
     </p>,
     document.body,
   );
+}
+
+function tileCrossesInset(
+  tile: LayoutBox,
+  scale: number,
+  shift: { x: number; y: number },
+  felt: { w: number; h: number } | null,
+  edge: AxisInsets | null,
+): boolean {
+  if (!felt || felt.w < 8 || felt.h < 8 || !edge || !(scale > 0)) return false;
+  const rect = renderedTileRect(felt, tile, scale, shift);
+  return Math.max(
+    edge.left - rect.left,
+    edge.top - rect.top,
+    rect.right - (felt.w - edge.right),
+    rect.bottom - (felt.h - edge.bottom),
+  ) > 0.6;
 }
 
 function place(box: LayoutBox, fit: LayoutBox): { left: number; top: number; width: number; height: number } {

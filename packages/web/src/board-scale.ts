@@ -1,5 +1,6 @@
 import type { BoardState } from "../../rules/src/board.js";
-import { FIT_MARGIN, layoutBoard, TILE_LONG, TILE_SHORT, type LayoutBox } from "../../rules/src/layout.js";
+import { FIT_MARGIN, extendLayout, extendLayoutFitting, layoutBoard, layoutOverlaps, TILE_LONG, TILE_SHORT, type BoardLayout, type FitBudget, type LayoutBox, type LayoutLimits } from "../../rules/src/layout.js";
+import { layoutPinwheel } from "../../rules/src/pinwheel.js";
 
 /** Inset from the wooden rails. The turn banner does not change this. */
 export const FELT_PAD_X = 22;
@@ -322,6 +323,10 @@ export function nextBoardScale(previous: number | null, computed: number, newHan
 
 /** Opening tile width, as a fraction of the table's screen. Middle of 12–15%. */
 export const OPEN_TILE_FRAC = 0.135;
+/** Opening long side, as a fraction of the viewport width. PlayDrift starts here. */
+export const PINWHEEL_LONG_FRAC = 0.125;
+/** Usable felt inset when the frame is thinner than this. */
+export const PINWHEEL_MARGIN = 35;
 /** Floor. The snake turns before the picture goes below this. About 4.5% of the screen. */
 export const MIN_TILE_FRAC = 0.045;
 /** Zoom out once the chain comes this close to the felt edge. */
@@ -334,8 +339,10 @@ export const CAMERA_COMFORT = 72;
  * long chain is at the floor.
  */
 export const CAMERA_EDGE = 30;
-/** One glide after a tile lands. Long enough for about 14 frames at 30fps. */
-export const CAMERA_EASE_MS = 480;
+/** One glide after the tile has snapped into its slot. About 0.4s. */
+export const CAMERA_EASE_MS = 400;
+/** The tile's own snap. The camera glide starts when this finishes. */
+export const TILE_SNAP_MS = 220;
 
 export interface CameraPose {
   scale: number;
@@ -344,20 +351,20 @@ export interface CameraPose {
 }
 
 /**
- * Matches `--camera-ease` in styles.css: cubic-bezier(0.41, 0.19, 0.59, 0.81).
- * At 30fps across 480ms no sample moves more than about a tenth of the trip.
+ * Smoothstep ease-in-out. Slope is 0 at both ends, so a glide starts and
+ * stops without a velocity jump, and it never overshoots.
+ * At 30fps across 400ms the fastest frame is about 12% of the trip.
  */
 export function cameraEase(t: number): number {
   const x = Math.min(1, Math.max(0, t));
-  const bez = (u: number, a: number, b: number) => 3 * (1 - u) * (1 - u) * u * a + 3 * (1 - u) * u * u * b + u * u * u;
-  let lo = 0;
-  let hi = 1;
-  for (let i = 0; i < 24; i += 1) {
-    const mid = (lo + hi) / 2;
-    if (bez(mid, 0.41, 0.59) < x) lo = mid;
-    else hi = mid;
-  }
-  return bez((lo + hi) / 2, 0.19, 0.81);
+  return x * x * (3 - 2 * x);
+}
+
+/** One compositor transform: pan and zoom together, origin at the stage's top left. */
+export function cameraTransform(pose: CameraPose, frame: { w: number; h: number }, lift = 0): string {
+  const x = pose.x - (frame.w * pose.scale) / 2;
+  const y = pose.y + lift - (frame.h * pose.scale) / 2;
+  return `translate3d(${x}px, ${y}px, 0) scale(${pose.scale})`;
 }
 
 export function poseAt(from: CameraPose, to: CameraPose, t: number): CameraPose {
@@ -453,6 +460,22 @@ export function renderedTileRect(
   const left = felt.w / 2 + shift.x + tile.x * scale;
   const top = felt.h / 2 + shift.y + tile.y * scale;
   return { left, top, right: left + tile.w * scale, bottom: top + tile.h * scale };
+}
+
+/** Design box that paints `screen` under this camera. The felt's top-left is the origin. */
+export function designFromScreen(
+  screen: { left: number; top: number; right: number; bottom: number },
+  felt: FeltSize,
+  scale: number,
+  shift: { x: number; y: number },
+): LayoutBox {
+  const safe = Math.max(0.05, scale);
+  return {
+    x: (screen.left - felt.w / 2 - shift.x) / safe,
+    y: (screen.top - felt.h / 2 - shift.y) / safe,
+    w: (screen.right - screen.left) / safe,
+    h: (screen.bottom - screen.top) / safe,
+  };
 }
 
 /** True when the two boxes overlap. `gap` keeps that many pixels of air as overlap too. */
@@ -581,6 +604,8 @@ export function settledHandCamera(input: {
   keepOuts?: readonly ScreenBox[];
   previous: number | null;
   heldLimits?: { width: number; height: number } | null;
+  /** Tiles already on the felt. The camera may zoom. The fold may not move them. */
+  committed?: BoardLayout | null;
 }): {
   scale: number;
   limits: { width: number; height: number };
@@ -599,27 +624,140 @@ export function settledHandCamera(input: {
     top: Math.max(input.frame.top, stacks.top),
     bottom: Math.max(input.frame.bottom, stacks.bottom),
   };
-  const solved = feltScale({
-    board: input.board,
-    felt: input.felt,
-    screenWidth: input.screenWidth,
-    previous: input.previous,
-    newHand: input.previous == null,
-    frame: edge,
-  });
-  let limits = input.heldLimits ?? solved.limits;
-  const grew = input.heldLimits != null && (solved.limits.width > input.heldLimits.width + 4 || solved.limits.height > input.heldLimits.height + 4);
-  const tighter = input.heldLimits != null && (solved.limits.width < input.heldLimits.width - 8 || solved.limits.height < input.heldLimits.height - 8);
-  if (!input.heldLimits || grew || tighter) limits = solved.limits;
-  const layout = layoutBoard(input.board, limits);
-  const scale = fitFrameScale({
-    tiles: layout.tiles,
-    felt: input.felt,
-    screenWidth: input.screenWidth,
-    frame: edge,
-    previous: input.previous,
-  });
-  return { scale, limits, obstacles: [], layout, nudge: { x: 0, y: 0 }, edge };
+  const open = (PINWHEEL_LONG_FRAC * Math.max(1, input.screenWidth)) / TILE_LONG;
+  const cap = input.previous == null || !Number.isFinite(input.previous) ? open : Math.min(input.previous, open);
+  const fitEdge = {
+    left: Math.max(edge.left, PINWHEEL_MARGIN),
+    right: Math.max(edge.right, PINWHEEL_MARGIN),
+    top: Math.max(edge.top, PINWHEEL_MARGIN),
+    bottom: Math.max(edge.bottom, PINWHEEL_MARGIN),
+  };
+  const room = safeRoom(input.felt, fitEdge);
+  const layout = layoutPinwheel(input.board, { roomW: room.w, roomH: room.h, openScale: open });
+  const box = chainBounds(layout.tiles, 0);
+  const fit = Math.min(room.w / Math.max(1, box.w), room.h / Math.max(1, box.h));
+  const scale = Math.min(cap, Number.isFinite(fit) && fit > 0 ? fit : cap);
+  return {
+    scale,
+    limits: { width: box.w, height: box.h },
+    obstacles: [],
+    layout,
+    nudge: { x: 0, y: 0 },
+    edge: fitEdge,
+  };
+}
+
+/** Shrink until the centred chain sits inside the frame. The room math can miss by a pixel once the chain is recentered. */
+function containedScale(
+  tiles: readonly LayoutBox[],
+  felt: FeltSize,
+  edge: AxisInsets,
+  scale: number,
+): number {
+  let next = scale;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const shift = {
+      x: chainViewShift(tiles, next).x + boardShift(edge).x,
+      y: chainViewShift(tiles, next).y + boardShift(edge).y,
+    };
+    let over = 0;
+    for (const tile of tiles) {
+      const rect = renderedTileRect(felt, tile, next, shift);
+      over = Math.max(
+        over,
+        edge.left - rect.left,
+        edge.top - rect.top,
+        rect.right - (felt.w - edge.right),
+        rect.bottom - (felt.h - edge.bottom),
+      );
+    }
+    if (over <= 0.4) return next;
+    const span = Math.min(felt.w - edge.left - edge.right, felt.h - edge.top - edge.bottom);
+    const fitted = (span - over - 1.5) / Math.max(1, span);
+    next *= Math.max(0.85, Math.min(0.985, fitted));
+  }
+  return next;
+}
+
+/**
+ * Fold the same chain into a few felt sizes and keep the one that stays
+ * largest on screen. A long arm turns into the open side instead of
+ * shrinking the tiles. The scale never goes above the opening size, and
+ * it never goes above the previous zoom.
+ */
+const READABLE_WIDTHS = [0.4, 0.55, 0.75, 1, 1.45, 2.1];
+const READABLE_HEIGHTS = [0.45, 0.7, 1, 1.45, 2.1, 2.9];
+
+export function chooseReadableLayout(
+  board: BoardState,
+  room: FeltSize,
+  cap: number,
+  held: { width: number; height: number } | null,
+  obstacles: LayoutBox[] = [],
+  committed: BoardLayout | null = null,
+): { limits: { width: number; height: number }; scale: number; layout: ReturnType<typeof layoutBoard> } {
+  const safeCap = Math.max(0.2, cap);
+  const baseW = Math.max(TILE_LONG * 2, room.w / safeCap);
+  const baseH = Math.max(TILE_LONG * 3, room.h / safeCap);
+  if (committed && committed.tiles.length > 0) {
+    const limits = held ?? { width: baseW, height: baseH };
+    const layout = extendLayoutFitting(committed, board, { ...limits, obstacles }, {
+      scale: safeCap,
+      roomW: room.w,
+      roomH: room.h,
+    });
+    const box = chainBounds(layout.tiles, 0);
+    return {
+      limits,
+      scale: Math.min(safeCap, room.w / Math.max(1, box.w), room.h / Math.max(1, box.h)),
+      layout,
+    };
+  }
+  const candidates: { width: number; height: number }[] = [];
+  if (held) candidates.push(held);
+  for (const widthFactor of READABLE_WIDTHS) {
+    for (const heightFactor of READABLE_HEIGHTS) {
+      candidates.push({
+        width: Math.max(TILE_LONG * 2, baseW * widthFactor),
+        height: Math.max(TILE_LONG * 3, baseH * heightFactor),
+      });
+    }
+  }
+  let best: { limits: { width: number; height: number }; scale: number; layout: ReturnType<typeof layoutBoard> } | null = null;
+  for (const limits of candidates) {
+    const layout = layoutBoard(board, { ...limits, obstacles });
+    if (layoutOverlaps(layout)) continue;
+    const box = chainBounds(layout.tiles, 0);
+    const fitW = room.w / Math.max(1, box.w);
+    const fitH = room.h / Math.max(1, box.h);
+    const scale = Math.min(safeCap, fitW, fitH);
+    const heldMatch = held != null && Math.abs(limits.width - held.width) < 1 && Math.abs(limits.height - held.height) < 1;
+    const better = best == null || scale > best.scale + 0.008 || (Math.abs(scale - best.scale) <= 0.008 && heldMatch);
+    if (better) best = { limits, scale, layout };
+    if (scale >= safeCap - 0.005) break;
+  }
+  if (best) return best;
+  const layout = layoutBoard(board, { ...(held ?? { width: baseW, height: baseH }), obstacles });
+  const box = chainBounds(layout.tiles, 0);
+  return {
+    limits: held ?? { width: baseW, height: baseH },
+    scale: Math.min(safeCap, room.w / Math.max(1, box.w), room.h / Math.max(1, box.h)),
+    layout,
+  };
+}
+
+/** Pull a play-target ghost back inside the copper inset. The tile stays full size when the room allows. */
+export function clampGhostToFelt(
+  box: { left: number; top: number; width: number; height: number },
+  bounds: { left: number; top: number; right: number; bottom: number },
+): { left: number; top: number; width: number; height: number } {
+  const roomW = Math.max(1, bounds.right - bounds.left);
+  const roomH = Math.max(1, bounds.bottom - bounds.top);
+  const width = Math.min(box.width, roomW);
+  const height = Math.min(box.height, roomH);
+  const left = Math.min(Math.max(box.left, bounds.left), bounds.right - width);
+  const top = Math.min(Math.max(box.top, bounds.top), bounds.bottom - height);
+  return { left, top, width, height };
 }
 
 /**
@@ -759,11 +897,56 @@ export function chainViewShift(
   return { x: -cx * scale, y: -cy * scale };
 }
 
+/** The fold the table paints. Tiles already down stay put. A limited fold that overlaps falls back to the open one only for the opening. */
+export function pictureFrom(
+  board: BoardState | null | undefined,
+  limits?: LayoutLimits | null,
+  previous?: BoardLayout | null,
+  budget?: FitBudget | null,
+  felt?: { roomW: number; roomH: number; openScale: number },
+): BoardLayout | null {
+  if (!board?.center) return null;
+  try {
+    return layoutPinwheel(board, felt ?? (budget ? { roomW: budget.roomW, roomH: budget.roomH, openScale: budget.scale } : undefined));
+  } catch {
+    try {
+      return layoutBoard(board, limits ?? undefined);
+    } catch {
+      return null;
+    }
+  }
+}
+
+function boxMoved(
+  before: { x: number; y: number; w: number; h: number },
+  after: { x: number; y: number; w: number; h: number },
+): boolean {
+  return before.w !== after.w || before.h !== after.h || Math.abs(before.x - after.x) > 0.5 || Math.abs(before.y - after.y) > 0.5;
+}
+
 /**
- * A tile that jumps across the felt, or turns, is not drawn while the picture
- * eases. Sliding it would pass through whatever is in the way. It reappears
- * on its new cell when the glide ends.
+ * The chain stays where the last play left it through DOMINO!, HAND WON,
+ * and the reveal. A fallback fold that slides tiles already on the felt is
+ * ignored. A finishing tile may join only when those tiles keep their boxes.
  */
+export function chainHeldAtHandEnd(
+  painted: BoardLayout | null,
+  next: BoardLayout | null,
+  hold: boolean,
+): BoardLayout | null {
+  if (!hold || !painted) return next;
+  if (!next) return painted;
+  const byId = new Map(painted.tiles.map((tile) => [tile.tileId, tile]));
+  for (const tile of next.tiles) {
+    const old = byId.get(tile.tileId);
+    if (old && boxMoved(old, tile)) return painted;
+  }
+  for (const tile of painted.tiles) {
+    if (!next.tiles.some((item) => item.tileId === tile.tileId)) return painted;
+  }
+  return next;
+}
+
 export function tilesRelocating(
   previous: ReadonlyMap<string, { x: number; y: number; w: number; h: number }>,
   next: readonly { tileId: string; x: number; y: number; w: number; h: number }[],

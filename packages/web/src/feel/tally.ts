@@ -43,3 +43,14 @@ export function handTally(input: {
   if (awarded !== pot) lines.push(String(awarded));
   return { parts, raw: pot, awarded, equation, low, tied, lines };
 }
+
+/**
+ * What this viewer may read at the end of the hand.
+ * Rookies get the addition and the raw sum. Everyone else keeps the award
+ * and the low-hand or tie call, and loses the arithmetic.
+ */
+export function shownTallyLines(tally: HandTally, showEquation: boolean): readonly string[] {
+  if (showEquation) return tally.lines;
+  const award = String(tally.awarded);
+  return tally.lines.filter((line) => line === award || line.includes("LOW HAND") || line.includes("TIED"));
+}

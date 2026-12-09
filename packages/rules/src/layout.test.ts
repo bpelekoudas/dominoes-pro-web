@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { ARM_IDS, openEnds, placeTile, type ArmId, type BoardState } from "./board.js";
+import { ARM_IDS, emptyBoard, openEnds, placeTile, type ArmId, type BoardState } from "./board.js";
 import {
   applyIntent,
   beginHand,
@@ -13,6 +13,7 @@ import {
 } from "./engine.js";
 import {
   ARM_GAP,
+  UNJOINED_GAP,
   boxGap,
   boxesOverlap,
   FIT_MARGIN,
@@ -20,7 +21,10 @@ import {
   HARD_WIDTH,
   insideHard,
   insidePhone,
+  adjacentHalvesMatch,
+  halfFacing,
   layoutBoard,
+  extendLayoutFitting,
   layoutOverlaps,
   PHONE_HEIGHT,
   PHONE_WIDTH,
@@ -31,6 +35,7 @@ import {
   type LayoutBox,
   type PlacedTile,
 } from "./layout.js";
+import { layoutPinwheel } from "./pinwheel.js";
 import { shuffleWithSeed } from "./rng.js";
 import { allTiles, tileById, type Tile } from "./tiles.js";
 
@@ -100,7 +105,11 @@ function assertLaidOut(board: BoardState, label: string, phone: boolean): void {
   }
   for (const end of layout.ends) {
     const host = layout.tiles.some((tile) => contains(tile, end));
-    expect(host, `${label} end ${end.id} is not on a tile`).toBe(true);
+    if (host) continue;
+    const spinner = layout.tiles.find((tile) => tile.spinner) ?? layout.tiles[0];
+    expect(spinner, `${label} end ${end.id} has no spinner`).toBeTruthy();
+    expect(boxesOverlap(end, spinner!), `${label} end ${end.id} covers the spinner`).toBe(false);
+    expect(boxGap(end, spinner!), `${label} end ${end.id} is not beside the spinner`).toBeLessThanOrEqual(TILE_GAP + 1);
   }
   const limitW = phone ? PHONE_WIDTH : HARD_WIDTH;
   const limitH = phone ? PHONE_HEIGHT : HARD_HEIGHT;
@@ -1258,6 +1267,126 @@ describe("board layout", () => {
           const where = `${hand.gameNumber}.${hand.handNumber} play ${play} ${action.intent.type === "play" ? action.intent.tileId : ""} ${limit ? `${limit.width}x${limit.height}` : "phone"}`;
           expect(layoutOverlaps(layout), where).toBe(false);
           if (hand.gameNumber === 2 && hand.handNumber === 3) assertJoined(match.hand.board, layout, where);
+        }
+      }
+    }
+  });
+});
+
+describe("spinner drop target", () => {
+  it("sits a full tile in the empty space beside an open side, and draws no target for a closed side", () => {
+    const empty = { center: null, arms: { west: [], east: [], north: [], south: [] }, spinnerOpen: false };
+    let board = placeTile(empty, "lead", tileById("6-6"));
+    board = placeTile(board, "east", tileById("5-6"));
+    const closed = layoutBoard(board);
+    expect(closed.ends.map((end) => end.id).sort()).toEqual(["east", "west"]);
+    board = placeTile(board, "west", tileById("4-6"));
+    const open = layoutBoard(board);
+    const center = open.tiles.find((tile) => tile.spinner)!;
+    for (const id of ["north", "south"] as const) {
+      const cap = open.ends.find((end) => end.id === id)!;
+      expect(cap.w * cap.h).toBeGreaterThanOrEqual(TILE_SHORT * TILE_SHORT * 0.8);
+      expect(boxesOverlap(cap, center)).toBe(false);
+      expect(boxGap(cap, center)).toBeLessThanOrEqual(TILE_GAP + 1);
+    }
+    const north = open.ends.find((end) => end.id === "north")!;
+    expect(north.y + north.h).toBeLessThanOrEqual(center.y + 1);
+  });
+
+  it("keeps tiles that do not join at least 30% of a short side apart", () => {
+    const empty = { center: null, arms: { west: [], east: [], north: [], south: [] }, spinnerOpen: false };
+    let board = placeTile(empty, "lead", tileById("6-6"));
+    const plays: Array<[ArmId, string]> = [
+      ["west", "5-6"], ["west", "5-5"], ["west", "4-5"], ["west", "3-4"], ["west", "2-3"], ["west", "1-2"], ["west", "0-1"],
+      ["east", "3-6"], ["east", "3-5"], ["east", "2-5"], ["east", "2-6"],
+      ["north", "4-6"], ["north", "1-4"], ["north", "1-1"],
+      ["south", "0-6"], ["south", "0-4"],
+    ];
+    let layout = layoutBoard(board, { width: 412, height: 628 });
+    for (const [arm, id] of plays) {
+      board = placeTile(board, arm, tileById(id));
+      layout = extendLayoutFitting(layout, board, { width: 412, height: 628 }, { scale: 1, roomW: 412, roomH: 628 });
+    }
+    const key = (a: string, b: string) => (a < b ? `${a}|${b}` : `${b}|${a}`);
+    const joined = new Set<string>();
+    for (const arm of ["west", "east", "north", "south"] as const) {
+      let prev = board.center!.tileId;
+      for (const tile of board.arms[arm]) {
+        joined.add(key(prev, tile.tileId));
+        prev = tile.tileId;
+      }
+    }
+    for (let i = 0; i < layout.tiles.length; i += 1) {
+      for (let j = i + 1; j < layout.tiles.length; j += 1) {
+        const left = layout.tiles[i]!;
+        const right = layout.tiles[j]!;
+        if (joined.has(key(left.tileId, right.tileId))) continue;
+        expect(boxGap(left, right)).toBeGreaterThanOrEqual(UNJOINED_GAP - 0.5);
+      }
+    }
+  });
+});
+
+describe("touching halves", () => {
+  function play(board: BoardState, endId: string, id: string): BoardState {
+    return placeTile(board, endId, tileById(id));
+  }
+
+  function spinnerChain(): BoardState {
+    let board = play(emptyBoard(), "lead", "5-5");
+    board = play(board, "west", "0-5");
+    board = play(board, "east", "1-5");
+    board = play(board, "north", "2-5");
+    board = play(board, "south", "3-5");
+    board = play(board, "west", "0-2");
+    board = play(board, "west", "2-3");
+    board = play(board, "west", "3-4");
+    board = play(board, "west", "4-6");
+    board = play(board, "east", "1-1");
+    board = play(board, "east", "1-4");
+    return board;
+  }
+
+  function expectTouching(board: BoardState, layout: BoardLayout): void {
+    expect(adjacentHalvesMatch(board, layout)).toBe(true);
+    const byId = new Map(layout.tiles.map((tile) => [tile.tileId, tile]));
+    const center = byId.get("5-5")!;
+    for (const arm of ARM_IDS) {
+      let parent = center;
+      for (const tile of board.arms[arm]) {
+        const placed = byId.get(tile.tileId)!;
+        const matched = tile.inward;
+        expect(halfFacing(placed, parent), `${arm} ${tile.tileId} touches ${parent.tileId}`).toBe(matched);
+        expect(halfFacing(parent, placed), `${arm} ${parent.tileId} meets ${tile.tileId}`).toBe(matched);
+        parent = placed;
+      }
+    }
+    const west = byId.get("0-5")!;
+    const east = byId.get("1-5")!;
+    const north = byId.get("2-5")!;
+    const south = byId.get("3-5")!;
+    expect(west.a).toBe(0);
+    expect(west.b).toBe(5);
+    expect(east.a).toBe(5);
+    expect(east.b).toBe(1);
+    expect(north.b).toBe(5);
+    expect(south.a).toBe(5);
+  }
+
+  it("puts the matched pip on the half that touches, on every arm and after a turn", () => {
+    const board = spinnerChain();
+    expectTouching(board, layoutPinwheel(board));
+    expectTouching(board, layoutBoard(board));
+  });
+
+  it("holds for dealt hands on both layout engines", () => {
+    for (const players of [2, 3, 4] as const) {
+      for (const mode of ["draw_one", "draw_until"] as const) {
+        for (let seed = 0; seed < 6; seed += 1) {
+          for (const board of playHand(players, mode, seed)) {
+            expect(adjacentHalvesMatch(board, layoutBoard(board)), `${players} ${mode} ${seed} fold`).toBe(true);
+            expect(adjacentHalvesMatch(board, layoutPinwheel(board)), `${players} ${mode} ${seed} pinwheel`).toBe(true);
+          }
         }
       }
     }

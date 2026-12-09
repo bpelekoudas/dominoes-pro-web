@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { MOTION } from "../../../rules/src/motion.js";
-import { handTally } from "./tally.js";
+import { handTally, shownTallyLines } from "./tally.js";
 import { playFeel } from "./synth.js";
 
 export function FeelCall({
@@ -114,53 +114,47 @@ export function FeelTally({
   winnerIds,
   awards,
   reduced,
+  showMath,
 }: {
   reason: "domino" | "locked" | "score";
   pipCounts: Record<string, number>;
   winnerIds: readonly string[];
   awards: Record<string, number>;
   reduced: boolean;
+  showMath: boolean;
 }) {
   const tally = handTally({ reason, pipCounts, winnerIds, awards });
-  const lineKey = tally.lines.join("\n");
-  const [step, setStep] = useState(reduced ? tally.lines.length - 1 : 0);
+  const lines = shownTallyLines(tally, showMath);
+  const lineKey = lines.join("\n");
+  const [step, setStep] = useState(reduced ? Math.max(0, lines.length - 1) : 0);
   const [seen, setSeen] = useState(lineKey);
   if (seen !== lineKey) {
     setSeen(lineKey);
-    setStep(reduced ? tally.lines.length - 1 : 0);
+    setStep(reduced ? Math.max(0, lines.length - 1) : 0);
   }
   useEffect(() => {
     if (reduced) return;
-    const timers = tally.lines.map((_, index) => window.setTimeout(() => setStep(index), index * 700));
+    const timers = lines.map((_, index) => window.setTimeout(() => setStep(index), index * 700));
     return () => {
       for (const timer of timers) window.clearTimeout(timer);
     };
   }, [lineKey, reduced]);
-  const text = tally.lines[Math.min(step, tally.lines.length - 1)] ?? "";
+  const text = lines[Math.min(step, Math.max(0, lines.length - 1))] ?? "";
   const spot = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
     const node = spot.current;
     if (!node || !text) return;
-    const tile = document.querySelector(".board-tile.last-move");
-    if (!tile) return;
-    const tr = tile.getBoundingClientRect();
-    const mine = node.getBoundingClientRect();
-    let top = window.innerHeight * 0.18;
-    let left = window.innerWidth / 2;
-    const hits = (y: number, x: number) =>
-      x - mine.width / 2 < tr.right + 8
-      && x + mine.width / 2 > tr.left - 8
-      && y < tr.bottom + 8
-      && y + mine.height > tr.top - 8;
-    if (hits(top, left)) {
-      const below = tr.bottom + 16;
-      const above = tr.top - mine.height - 16;
-      if (below + mine.height < window.innerHeight * 0.72) top = below;
-      else if (above > 56) top = above;
-      else left = tr.left > window.innerWidth / 2 ? tr.left - mine.width / 2 - 16 : tr.right + mine.width / 2 + 16;
+    const tray = document.querySelector(".hand-tray");
+    const trayBox = tray?.getBoundingClientRect();
+    if (trayBox && trayBox.width > 1 && trayBox.top > 40) {
+      node.style.top = `${trayBox.top + 4}px`;
+      node.style.left = `${trayBox.left + trayBox.width / 2}px`;
+      return;
     }
-    node.style.top = `${top}px`;
-    node.style.left = `${left}px`;
+    const felt = document.querySelector(".table-scroll");
+    const feltBox = felt?.getBoundingClientRect();
+    node.style.top = feltBox && feltBox.top > 28 ? `${Math.max(8, feltBox.top - 28)}px` : "8px";
+    node.style.left = `${window.innerWidth / 2}px`;
   }, [text, step]);
   if (!text) return null;
   return (

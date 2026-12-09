@@ -7,12 +7,33 @@
  * `npm run build:rules` first so the replay checker can import @uhoh/rules.
  */
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { alignedFronts, createSeatSync, exposedTotal, handCountsMatch, ingest, publicSignature, scoreMove, shiftFronts } from "./soak-sync.mjs";
+import { alignedFronts, createSeatSync, exposedTotal, handCountsMatch, ingest, owedIntent, publicSignature, scoreMove, shiftFronts, shouldResendTurn, turnActionKey } from "./soak-sync.mjs";
 
 const runId = randomUUID();
+
+function artifactDir() {
+  const requested = process.env.SOAK_ARTIFACTS;
+  const candidates = requested ? [requested] : ["/opt/cursor/artifacts", path.resolve("artifacts")];
+  for (const dir of candidates) {
+    try {
+      mkdirSync(dir, { recursive: true });
+      const probe = path.join(dir, ".soak-write");
+      writeFileSync(probe, "ok");
+      rmSync(probe);
+      return dir;
+    } catch {
+      // This location is missing or not writable. Try the next one.
+    }
+  }
+  throw new Error("No writable artifacts directory. Set SOAK_ARTIFACTS.");
+}
+
+const STILL = ".hand-tile,.bone-pile,.hand-tray{animation:none !important;transition:none !important}";
+const HIDE_CHROME = `[data-uhoh=title],[data-uhoh=impact],.score-pop{visibility:hidden !important}${STILL}`;
+const HIDE_BLAST = `${HIDE_CHROME}[data-uhoh=blast]{display:none !important}`;
 
 const MODES = [
   { seats: 2, boneyardMode: "draw_until", seriesLength: 3 },
@@ -28,6 +49,12 @@ const MODES = [
 
 /** Galaxy Z Fold 7 inner screen in CSS pixels: 1968×2184 at the cover's 2.625 scale. */
 const FOLD_INNER = { width: 751, height: 832 };
+const BIG_SCORE_SIZES = [
+  { name: "390x844", width: 390, height: 844 },
+  { name: "412x915", width: 412, height: 915 },
+  { name: "344x882", width: 344, height: 882 },
+  { name: "904x1060", width: 904, height: 1060 },
+];
 const TOKEN_VIEWPORTS = [
   { name: "390x844", width: 390, height: 844 },
   { name: "344x882", width: 344, height: 882 },
@@ -54,7 +81,9 @@ const {
   scoreDomino,
   scoreLocked,
   shuffleWithSeed,
+  adjacentHalvesMatch,
   layoutBoard,
+  layoutPinwheel,
   layoutOverlaps,
   tilesOnBoard,
   winsNeeded,
@@ -632,6 +661,7 @@ async function playMatch(mode, index, options) {
   let actions = 0;
   let reconnectStarted = false;
   let hold = false;
+  let healing = false;
 
   const fail = (message) => {
     if (failure) return;
@@ -656,6 +686,11 @@ async function playMatch(mode, index, options) {
       return;
     }
     if (message.type === "error") {
+      if (/The table lost this seat/i.test(message.message) && (seat.resumes ?? 0) < 2) {
+        seat.resumes = (seat.resumes ?? 0) + 1;
+        void resumeDropped(seat).catch((error) => fail(error instanceof Error ? error.message : String(error)));
+        return;
+      }
       fail(`Server error: ${message.message}`);
       return;
     }
@@ -782,6 +817,17 @@ async function playMatch(mode, index, options) {
       if (pictures.some((layout) => layoutOverlaps(layout))) {
         throw new Error("A tile covers another tile.");
       }
+      const layouts = [...pictures];
+      try {
+        layouts.push(layoutPinwheel(view.board));
+      } catch {
+        // A board the pinwheel will not draw still has to match in the fold layout.
+      }
+      for (const layout of layouts) {
+        if (!adjacentHalvesMatch(view.board, layout)) {
+          throw new Error("A tile's touching half does not match the pip it was played on.");
+        }
+      }
     }
     if (!view.board?.center) {
       if (view.openTotal !== 0) throw new Error("An empty board reported open points.");
@@ -907,16 +953,7 @@ async function playMatch(mode, index, options) {
     }
     if (view.turnPlayerId !== seat.playerId) return;
     if (view.phase !== "play" && view.phase !== "draw" && view.phase !== "knock") return;
-    const key = [
-      view.gameNumber,
-      view.handNumber,
-      view.phase,
-      view.you.hand.length,
-      view.boneyardCount,
-      view.lastPlay?.seq ?? 0,
-      view.lastEvent?.kind ?? "",
-      view.lastEvent?.playerId ?? "",
-    ].join(":");
+    const key = turnActionKey(view);
     if (seat.acted.has(key)) return;
     const intent = chooseIntent(view);
     seat.acted.add(key);
@@ -993,12 +1030,16 @@ async function playMatch(mode, index, options) {
     const deadline = Date.now() + 60 * 60 * 1000;
     while (!done && !failure) {
       if (Date.now() > deadline) fail("The match ran longer than 60 minutes.");
+      nudgeQuietTurn();
       if (Date.now() - lastActivity > args.stallMs) {
         const frozen = seats.map((seat) => seat.view).find(Boolean);
         if (frozen?.boneyardCount === 0 && frozen.lastEvent?.kind === "knock") {
           fail("Stalled after a knock with an empty boneyard.");
         }
-        fail(`No state change for more than ${Math.round(args.stallMs / 1000)}s.`);
+        const owed = seats.find((seat) => owedIntent(seat.view));
+        const intent = owed ? owedIntent(owed.view) : null;
+        const who = owed && intent ? ` ${owed.name} was owed a ${intent.type}${intent.tileId ? ` of ${intent.tileId}` : ""}.` : "";
+        fail(`No state change for more than ${Math.round(args.stallMs / 1000)}s.${who}`);
       }
       if (
         options.reconnect &&
@@ -1035,6 +1076,42 @@ async function playMatch(mode, index, options) {
   if (failureError) throw failureError;
   return stats;
 
+  // A move the harness already sent that never changed the table, or a turn
+  // that was visible and never sent. Ask once more before the stall clock.
+  function nudgeQuietTurn() {
+    if (hold || healing || failure || done) return;
+    const quiet = Date.now() - lastActivity;
+    if (!seats.every((seat) => seat.queue.length === 0)) {
+      if (quiet < 1_500) return;
+      const behind = seats.find((seat) => seat.queue.length === 0) ?? seats[0];
+      healing = true;
+      void resumeDropped(behind)
+        .catch((error) => fail(error instanceof Error ? error.message : String(error)))
+        .finally(() => {
+          healing = false;
+        });
+      return;
+    }
+    try {
+      for (const seat of seats) {
+        const view = seat.view;
+        if (!view) continue;
+        if (!seat.acted.has(turnActionKey(view))) {
+          act(seat);
+          continue;
+        }
+        if (!shouldResendTurn(view, seat.acted, quiet, seat.nudged)) continue;
+        const key = turnActionKey(view);
+        seat.nudged = key;
+        seat.acted.delete(key);
+        act(seat);
+        return;
+      }
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   async function resumeDropped(seat) {
     hold = true;
     try {
@@ -1058,6 +1135,8 @@ async function playMatch(mode, index, options) {
       }
       for (const player of seats) {
         player.queue = [];
+        player.acted?.clear();
+        player.nudged = "";
         if (!player.latest) continue;
         player.view = player.latest;
         player.tailSig = publicSignature(player.latest);
@@ -1187,7 +1266,18 @@ function auditTokenSlots() {
   const checkSlots = (label, placeToken) => {
     const slots = [...document.querySelectorAll("[data-token-slot]")];
     const edges = slots.map((slot) => slot.getAttribute("data-edge") || "bottom").sort();
-    if (slots.length < 2) return { ok: false, reason: "Every seat needs a token slot.", count: slots.length, edges, label };
+    if (slots.length < 2) {
+      return {
+        ok: false,
+        reason: "Every seat needs a token slot.",
+        count: slots.length,
+        edges,
+        label,
+        href: location.href,
+        text: (document.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 240),
+        errs: window.__errs || [],
+      };
+    }
     const blockers = blockersNow();
     for (const slot of slots) {
       const box = boxOf(slot);
@@ -1342,7 +1432,7 @@ async function checkTokenSlots(page, outDir, label, { full = false } = {}) {
     // The chain eases for 480ms after a resize. Measuring during that glide
     // sees a tile still crossing a slot it will leave.
     await settleCamera(page);
-    const audit = await page.evaluate(auditTokenSlots);
+    let audit = await page.evaluate(auditTokenSlots);
     if (!audit.ok) {
       const saved = await saveUiFailure(page, outDir, audit);
       throw new Error(`${label} ${size.name}: ${audit.reason} Screenshot: ${saved.shot} Details: ${saved.dump}`);
@@ -1351,6 +1441,473 @@ async function checkTokenSlots(page, outDir, label, { full = false } = {}) {
   }
   await page.setViewportSize({ width: 390, height: 844 });
   return notes.join("; ");
+}
+
+async function stressFoldCover(browser, origin) {
+  const notes = [];
+  for (let hand = 1; hand <= 2; hand += 1) {
+    const page = await browser.newPage({ viewport: { width: 344, height: 882 } });
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(String(error)));
+    page.on("console", (message) => {
+      if (message.type() === "error") errors.push(message.text());
+    });
+    await page.addInitScript(() => {
+      const rewrite = (data) => {
+        if (typeof data !== "string" || !data.includes('"lastPlay"')) return data;
+        try {
+          const msg = JSON.parse(data);
+          const play = msg.view && msg.view.lastPlay;
+          if (!play || !play.tileId) return data;
+          const award = window.__bigAward;
+          if (award && play.seq !== window.__bigSeq) {
+            window.__bigSeq = play.seq;
+            window.__bigHeld = award;
+            window.__bigAward = 0;
+          }
+          if (play.seq === window.__bigSeq && window.__bigHeld) {
+            play.awarded = window.__bigHeld;
+            return JSON.stringify(msg);
+          }
+          return data;
+        } catch {
+          return data;
+        }
+      };
+      const desc = Object.getOwnPropertyDescriptor(WebSocket.prototype, "onmessage");
+      Object.defineProperty(WebSocket.prototype, "onmessage", {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get() { return desc.get.call(this); },
+        set(fn) { desc.set.call(this, (event) => fn({ data: rewrite(event.data) })); },
+      });
+    });
+    await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    if (await page.locator("[data-screen=splash]").count()) await page.locator("[data-screen=splash]").click();
+    await page.locator(".arcade-name input").fill(`fold-${hand}`);
+    if (await page.locator("[data-action=age-13]").count()) await page.locator("[data-action=age-13]").click();
+    await page.locator("[data-action=solo]").click();
+    await page.locator("[data-screen=mode] button", { hasText: /^4$/ }).click();
+    await page.locator("[data-action=start-solo]").click();
+    await page.waitForSelector(".token-slot", { timeout: 25_000 });
+    for (const score of [20, 25, 30]) {
+      await page.evaluate((next) => { window.__bigAward = next; window.__bigHeld = 0; }, score);
+      let shown = false;
+      for (let watch = 0; watch < 40 && !shown; watch += 1) {
+        shown = await page.evaluate((next) => {
+          const title = document.querySelector(`[data-uhoh="title"][data-awarded="${next}"]`);
+          const video = document.querySelector("[data-uhoh=blast-video]");
+          return Boolean(title) && video instanceof HTMLVideoElement && video.currentTime > 0.04;
+        }, score);
+        if (shown) break;
+        await page.evaluate(() => {
+          if (!window.__bigAward) return;
+          document.querySelector(".hint-dismiss")?.click();
+          const playable = document.querySelector(".hand-tile[data-playable=true]");
+          const selected = document.querySelector(".hand-tile.selected");
+          if (!selected && playable instanceof HTMLElement) playable.click();
+          else {
+            const hot = document.querySelector("[data-end-id][data-hot=true]");
+            if (hot instanceof HTMLElement) hot.click();
+            else if (playable instanceof HTMLElement) playable.click();
+            else document.querySelector("[data-action=draw], [data-action=knock], [data-action=continue]")?.click();
+          }
+        });
+        await page.waitForTimeout(150);
+      }
+      if (!shown) throw new Error(`Fold cover hand ${hand} never showed +${score}`);
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(200);
+      await page.setViewportSize({ width: 344, height: 882 });
+      await page.waitForTimeout(400);
+      const snap = await page.evaluate(() => ({
+        slots: document.querySelectorAll("[data-token-slot]").length,
+        text: (document.body.innerText || "").replace(/\s+/g, " ").trim().slice(0, 80),
+      }));
+      if (snap.slots < 4) {
+        throw new Error(`Fold cover hand ${hand} lost its seats during +${score}: ${JSON.stringify(snap)}`);
+      }
+      notes.push(`hand ${hand} +${score} slots ${snap.slots}`);
+      await page.waitForFunction(() => !document.querySelector("[data-uhoh=title]"), { timeout: 5000 }).catch(() => undefined);
+    }
+    const noisy = errors.filter((line) => /185|Maximum update depth/i.test(line));
+    if (noisy.length > 0) throw new Error(`Fold cover hand ${hand} hit the update loop: ${noisy[0]}`);
+    await page.close();
+  }
+  return `fold cover loop ${notes.join(", ")}`;
+}
+
+async function checkBigScores(browser, origin, outDir) {
+  const notes = [];
+  const pageErrors = [];
+  const installRewrite = async (page) => page.addInitScript(() => {
+    const rewrite = (data) => {
+      if (typeof data !== "string" || !data.includes('"lastPlay"')) return data;
+      try {
+        const msg = JSON.parse(data);
+        const play = msg.view && msg.view.lastPlay;
+        if (!play || !play.tileId) return data;
+        const award = window.__bigAward;
+        if (award && play.seq !== window.__bigSeq) {
+          window.__bigSeq = play.seq;
+          window.__bigHeld = award;
+          window.__bigAward = 0;
+        }
+        if (play.seq === window.__bigSeq && window.__bigHeld) {
+          play.awarded = window.__bigHeld;
+          const scorer = (msg.view.players || []).find((player) => player.id === play.playerId);
+          if (scorer && window.__bigFx) scorer.effectId = window.__bigFx;
+          window.__seenAwards = (window.__seenAwards || []).concat(play.awarded).slice(-6);
+          return JSON.stringify(msg);
+        }
+        return data;
+      } catch {
+        return data;
+      }
+    };
+    const desc = Object.getOwnPropertyDescriptor(WebSocket.prototype, "onmessage");
+    Object.defineProperty(WebSocket.prototype, "onmessage", {
+      configurable: true,
+      enumerable: desc.enumerable,
+      get() { return desc.get.call(this); },
+      set(fn) {
+        desc.set.call(this, (event) => fn({ data: rewrite(event.data) }));
+      },
+    });
+  });
+  const passes = Math.max(1, Number(process.env.SOAK_PASSES) || 1);
+  const only = (process.env.SOAK_VIEWPORTS || "").split(",").map((name) => name.trim()).filter(Boolean);
+  const sizes = only.length > 0 ? BIG_SCORE_SIZES.filter((size) => only.includes(size.name)) : BIG_SCORE_SIZES;
+  if (sizes.length === 0) throw new Error(`SOAK_VIEWPORTS matched nothing: ${only.join(", ")}`);
+  for (let pass = 0; pass < passes; pass += 1) {
+  for (const size of sizes) {
+    const onlyFx = (process.env.SOAK_EFFECTS || "").split(",").map((name) => name.trim()).filter(Boolean);
+    const effects = onlyFx.length > 0 ? onlyFx : ["glass", "fire", "lightning", "money", "confetti", "tumble", "quake", "trophy", "fireworks", "legend", "explosion"];
+    for (const fx of effects) {
+      const page = await browser.newPage({ viewport: { width: size.width, height: size.height } });
+      page.on("pageerror", (error) => pageErrors.push(String(error)));
+      page.on("console", (message) => {
+        if (message.type() === "error") pageErrors.push(message.text());
+      });
+      await installRewrite(page);
+      await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      await page.locator("[data-screen=splash], .arcade-home .arcade-name input").first().waitFor({ timeout: 15_000 });
+      if (await page.locator("[data-screen=splash]").count()) await page.locator("[data-screen=splash]").click();
+      await page.locator(".arcade-name input").fill(`soak-${fx}`);
+      if (await page.locator("[data-action=age-13]").count()) await page.locator("[data-action=age-13]").click();
+      await page.locator("[data-action=solo]").click();
+      await page.locator("[data-screen=mode] button", { hasText: /^2$/ }).click();
+      await page.locator("[data-action=start-solo]").click();
+      await page.waitForSelector(".hand-tile", { timeout: 25_000 });
+      await settleCamera(page);
+    const scores = fx === "glass" || fx === "lightning" || fx === "explosion" ? [20, 25, 30] : [20, 25];
+    for (const score of scores) {
+      await page.evaluate(({ next, effect }) => { window.__bigAward = next; window.__bigFx = effect; window.__bigHeld = 0; window.__momentLog = []; window.__holdMoment = true; }, { next: score, effect: fx });
+      let shown = null;
+      let lastProbe = null;
+      let seenProbe = null;
+      // A play can land on the last look, with the clip mounted and currentTime
+      // still 0. Those extra looks are for the clock, not another tile.
+      let extra = 0;
+      for (let watch = 0; watch < 40 + extra && !shown; watch += 1) {
+        const armed = await page.evaluate(() => Boolean(window.__bigAward));
+        if (armed) {
+          await page.evaluate(() => {
+            document.querySelector(".hint-dismiss")?.click();
+            const playable = document.querySelector(".hand-tile[data-playable=true]");
+            const selected = document.querySelector(".hand-tile.selected");
+            if (!selected && playable instanceof HTMLElement) playable.click();
+            else {
+              const hot = document.querySelector("[data-end-id][data-hot=true]");
+              if (hot instanceof HTMLElement) hot.click();
+              else if (playable instanceof HTMLElement) playable.click();
+              else {
+                const draw = document.querySelector("[data-action=draw], [data-action=knock], [data-action=continue]");
+                if (draw instanceof HTMLElement) draw.click();
+              }
+            }
+          });
+        }
+        lastProbe = await page.evaluate((next) => {
+          const title = document.querySelector(`[data-uhoh="title"][data-awarded="${next}"]`);
+          const video = document.querySelector("[data-uhoh=blast-video]");
+          const shatter = document.querySelector("[data-uhoh=shatter]");
+          const time = video instanceof HTMLVideoElement ? video.currentTime : 0;
+          const played = time > 0.04;
+          const felt = document.querySelector(".table-scroll");
+          const snap = { moment: felt?.getAttribute("data-moment") || "", award: felt?.getAttribute("data-live-award") || "", phase: document.documentElement.dataset.uhohPhase || "", time: Number(time.toFixed(2)) };
+          window.__momentLog = (window.__momentLog || []).concat(snap).slice(-8);
+          if (!title || (!played && !shatter)) {
+            return { ok: false, award: window.__bigAward, held: window.__bigHeld, seq: window.__bigSeq, seen: window.__seenAwards || [], glass: Boolean(shatter), video: Boolean(video), time: snap.time, phase: snap.phase, titles: [...document.querySelectorAll("[data-uhoh=title]")].map((node) => node.getAttribute("data-awarded")), moment: snap.moment, liveAward: snap.award, log: window.__momentLog, anchor: felt?.getAttribute("data-anchor") || "", lastTile: felt?.getAttribute("data-last-tile") || "", tiles: document.querySelectorAll("[data-board-tile]").length };
+          }
+          const opacity = Number(getComputedStyle(title).opacity);
+          const box = title.getBoundingClientRect();
+          const hits = [...document.querySelectorAll("[data-board-tile], .edge-badge, .seat-chip")].filter((node) => {
+            const other = node.getBoundingClientRect();
+            if (other.width < 2 || other.height < 2) return false;
+            return box.left < other.right - 2 && box.right > other.left + 2 && box.top < other.bottom - 2 && box.bottom > other.top + 2;
+          }).map((node) => node.getAttribute("data-board-tile") || node.className);
+          const z = Number(getComputedStyle(title).zIndex);
+          const blast = document.querySelector("[data-uhoh=blast]");
+          const tap = blast ? getComputedStyle(blast).pointerEvents : "none";
+          // The clip is on screen immediately. The "+N" fades in on the
+          // moment's own timing, and a later real play may replace it.
+          const titleUp = opacity >= 0.5 || (played && box.width >= 40);
+          const clear = opacity < 0.5 || hits.length === 0;
+          return { ok: played && titleUp && clear && z >= 80 && box.width >= 40 && tap === "none", opacity, z, hits, time: snap.time, tap, w: Math.round(box.width), h: Math.round(box.height) };
+        }, score);
+        if (lastProbe && (lastProbe.titles?.length || lastProbe.glass || lastProbe.video || lastProbe.moment)) seenProbe = lastProbe;
+        const waitingOnClock = Boolean(
+          lastProbe && lastProbe.ok === false && lastProbe.video && (lastProbe.titles?.length ?? 0) > 0 && lastProbe.time < 0.05 && !lastProbe.glass,
+        );
+        if (waitingOnClock && extra < 12) extra += 1;
+        if (lastProbe && lastProbe.ok) shown = lastProbe;
+        else await page.waitForTimeout(waitingOnClock ? 100 : 200);
+      }
+      if (!shown) {
+        const waiting = Boolean(seenProbe && seenProbe.video && (seenProbe.titles?.length ?? 0) > 0 && seenProbe.time < 0.05);
+        const reason = waiting
+          ? "clip was on screen but had not started"
+          : seenProbe?.hits?.length
+            ? "score is covering a tile"
+            : "animation is hidden or covering a tile";
+        throw new Error(`The ${fx} ${score} ${reason} at ${size.name}: ${JSON.stringify(seenProbe || lastProbe)}`);
+      }
+      await page.evaluate(() => {
+        const video = document.querySelector("[data-uhoh=blast-video]");
+        const blast = document.querySelector("[data-uhoh=blast]");
+        if (!(video instanceof HTMLVideoElement)) return Promise.resolve();
+        // Legend holds on the crest after the burst. The still is that hold, not the 1.2s mark.
+        const mid = blast?.getAttribute("data-fx") === "legend" ? 1.35 : 0.45;
+        const seek = video.currentTime < mid - 0.05
+          ? new Promise((resolve) => {
+              const done = () => {
+                video.removeEventListener("seeked", done);
+                resolve();
+              };
+              video.addEventListener("seeked", done);
+              video.currentTime = mid;
+            })
+          : Promise.resolve();
+        return seek.then(() => {
+          video.pause();
+        });
+      });
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      if (!process.env.SOAK_PASSES && score === 20 && (size.name === "390x844" || size.name === "904x1060" || fx === "legend")) {
+        const label = size.name.split("x")[0];
+        const shot = fx === "quake" ? "earthquake" : fx;
+        // The clip fades itself out on a 1.2s clock. Hold it open for this still,
+        // taken before the pixel checks, so the picture is the middle of the burst.
+        await page.screenshot({
+          path: path.join(artifactDir(), `fx-${shot}-${label}.png`),
+          style: "[data-uhoh=blast]{animation:none !important;opacity:1 !important}",
+        });
+      }
+      const shots = await blastShots(page);
+      if (!shots.ok) throw new Error(`The ${fx} clip draws a square on the felt at ${size.name}: ${JSON.stringify(shots)}`);
+      const hand = await handStill(page, shots);
+      if (!hand.ok) throw new Error(`The ${fx} clip covers the hand at ${size.name}: ${JSON.stringify(hand)}`);
+      const seam = await feltSeam(page, shots);
+      if (!seam.ok) throw new Error(`The ${fx} clip draws a square on the felt at ${size.name}: ${JSON.stringify(seam)}`);
+      notes.push(`${size.name} ${fx} +${score}`);
+      await page.evaluate(() => { window.__holdMoment = false; });
+      await page.waitForFunction(() => !document.querySelector("[data-uhoh=title]"), { timeout: 5000 }).catch(() => undefined);
+    }
+      await page.close();
+    }
+  }
+  }
+  const noisy = pageErrors.filter((line) => !/favicon|Failed to load resource|ResizeObserver loop/i.test(line));
+  if (noisy.length > 0) throw new Error(`Console errors during 20+ scores: ${noisy.slice(0, 3).join(" | ")}`);
+  return `big scores ${notes.join(", ")}`;
+}
+
+function rawRgb(file) {
+  const result = spawnSync("ffmpeg", ["-v", "error", "-i", file, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"], { maxBuffer: 16_000_000 });
+  return result.stdout;
+}
+
+function videoBlackAt(buf, view, x, y) {
+  if (!buf || x < 0 || y < 0 || x >= view.width || y >= view.height) return false;
+  const index = (y * view.width + x) * 3;
+  return buf[index] <= 18 && buf[index + 1] <= 18 && buf[index + 2] <= 18;
+}
+
+async function traySentinels(page) {
+  return page.evaluate(() => {
+    const tray = document.querySelector(".hand-tray");
+    if (!tray) return [];
+    const box = tray.getBoundingClientRect();
+    const y = Math.round(box.bottom - 3);
+    return [Math.round(box.left + 8), Math.round(box.right - 8)].map((x) => ({ x, y }));
+  });
+}
+
+// Hiding the <video> with visibility leaves Chrome's overlay up for a frame.
+// That frame is video-black (RGB 16) outside the round mask, so the hand and
+// the felt look covered. The screenshot stylesheet removes the clip for that
+// shot only, and a video-black tray corner means the overlay is still there.
+async function captureBlast(page, file, { hide, sentinels }) {
+  const view = page.viewportSize();
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    if (attempt > 0) await page.waitForTimeout(40);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.screenshot({ path: file, style: hide ? HIDE_BLAST : HIDE_CHROME });
+    if (blankShot(file, view)) continue;
+    const buf = rawRgb(file);
+    if (sentinels.some((point) => videoBlackAt(buf, view, point.x, point.y))) continue;
+    return true;
+  }
+  return false;
+}
+
+async function blastShots(page) {
+  const geometry = await page.evaluate(() => {
+    const video = document.querySelector("[data-uhoh=blast-video]");
+    const blast = document.querySelector("[data-uhoh=blast]");
+    const felt = document.querySelector(".table-scroll");
+    if (!(video instanceof HTMLVideoElement) || !(blast instanceof HTMLElement) || !felt) return null;
+    const rects = [...document.querySelectorAll(".hand-tile .domino, .bone-pile")].map((node) => {
+      const box = node.getBoundingClientRect();
+      return { x: Math.round(box.left), y: Math.round(box.top), w: Math.round(box.width), h: Math.round(box.height) };
+    }).filter((box) => box.w > 4 && box.h > 4);
+    const tray = document.querySelector(".hand-tray");
+    const trayBox = tray ? tray.getBoundingClientRect() : null;
+    const sentinels = trayBox ? [Math.round(trayBox.left + 8), Math.round(trayBox.right - 8)].map((x) => ({ x, y: Math.round(trayBox.bottom - 3) })) : [];
+    const v = blast.getBoundingClientRect();
+    const f = felt.getBoundingClientRect();
+    const midX = Math.min(f.right - 6, Math.max(f.left + 6, (v.left + v.right) / 2));
+    const midY = Math.min(f.bottom - 6, Math.max(f.top + 6, (v.top + v.bottom) / 2));
+    const onFelt = (point) => point.x > f.left + 2 && point.x < f.right - 2 && point.y > f.top + 2 && point.y < f.bottom - 2;
+    const pairs = [
+      [{ x: v.left + 16, y: midY }, { x: v.left - 4, y: midY }],
+      [{ x: v.right - 16, y: midY }, { x: v.right + 4, y: midY }],
+      [{ x: midX, y: v.top + 16 }, { x: midX, y: v.top - 4 }],
+      [{ x: midX, y: v.bottom - 16 }, { x: midX, y: v.bottom + 4 }],
+    ];
+    const found = pairs.find(([inside, outside]) => onFelt(inside) && onFelt(outside));
+    return { rects, sentinels, points: found ? { inside: found[0], outside: found[1] } : { covered: true } };
+  });
+  if (!geometry) return { ok: false, reason: "The filmed clip was gone." };
+  const stamp = Date.now();
+  const bare = path.join("/tmp", `blast-bare-${stamp}.png`);
+  const live = path.join("/tmp", `blast-live-${stamp}.png`);
+  if (!(await captureBlast(page, bare, { hide: true, sentinels: geometry.sentinels }))) return { ok: false, reason: "The hidden clip left a black ring." };
+  if (!(await captureBlast(page, live, { hide: false, sentinels: geometry.sentinels }))) return { ok: false, reason: "The clip left a black ring on the hand." };
+  return { ok: true, bare, live, rects: geometry.rects, points: geometry.points };
+}
+
+async function handStill(page, shots = null) {
+  const pair = shots ?? await blastShots(page);
+  if (!pair.ok) return pair;
+  const rects = pair.rects ?? await page.evaluate(() => {
+    return [...document.querySelectorAll(".hand-tile .domino, .bone-pile")].map((node) => {
+      const box = node.getBoundingClientRect();
+      return { x: Math.round(box.left), y: Math.round(box.top), w: Math.round(box.width), h: Math.round(box.height) };
+    }).filter((box) => box.w > 4 && box.h > 4);
+  });
+  if (rects.length < 2) return { ok: false, reason: "The hand or the draw pile is missing." };
+  const { bare, live } = pair;
+  const view = page.viewportSize();
+  const before = rawRgb(bare);
+  const after = rawRgb(live);
+  let delta = 0;
+  let samples = 0;
+  let covered = 0;
+  for (const rect of rects) {
+    for (let y = rect.y; y < rect.y + rect.h; y += 2) {
+      if (y < 0 || y >= view.height) continue;
+      for (let x = rect.x; x < rect.x + rect.w; x += 2) {
+        if (x < 0 || x >= view.width) continue;
+        const index = (y * view.width + x) * 3;
+        const lift = Math.max(
+          Math.abs(before[index] - after[index]),
+          Math.abs(before[index + 1] - after[index + 1]),
+          Math.abs(before[index + 2] - after[index + 2]),
+        );
+        samples += 1;
+        if (lift > delta) delta = lift;
+        if (lift > 24) covered += 1;
+      }
+    }
+  }
+  // The opaque disc covers a wide run of the hand. One pip shifting between
+  // the two shots moves only a few samples.
+  return { ok: covered < 80 && samples > 20, delta, covered, samples };
+}
+
+function blankShot(file, view) {
+  const buf = rawRgb(file);
+  if (!buf || buf.length < view.width * view.height * 3) return true;
+  const spots = [[24, 24], [Math.floor(view.width / 2), 80], [40, view.height - 40]];
+  let dark = 0;
+  for (const [x, y] of spots) {
+    const index = (y * view.width + x) * 3;
+    if (buf[index] < 6 && buf[index + 1] < 6 && buf[index + 2] < 6) dark += 1;
+  }
+  return dark === spots.length;
+}
+
+async function feltSeam(page, shots = null) {
+  const readPoints = () => page.evaluate(() => {
+    const video = document.querySelector("[data-uhoh=blast-video]");
+    const blast = document.querySelector("[data-uhoh=blast]");
+    const felt = document.querySelector(".table-scroll");
+    if (!(video instanceof HTMLVideoElement) || !(blast instanceof HTMLElement) || !felt) return null;
+    const v = blast.getBoundingClientRect();
+    const f = felt.getBoundingClientRect();
+    const midX = Math.min(f.right - 6, Math.max(f.left + 6, (v.left + v.right) / 2));
+    const midY = Math.min(f.bottom - 6, Math.max(f.top + 6, (v.top + v.bottom) / 2));
+    const onFelt = (point) => point.x > f.left + 2 && point.x < f.right - 2 && point.y > f.top + 2 && point.y < f.bottom - 2;
+    const pairs = [
+      [{ x: v.left + 16, y: midY }, { x: v.left - 4, y: midY }],
+      [{ x: v.right - 16, y: midY }, { x: v.right + 4, y: midY }],
+      [{ x: midX, y: v.top + 16 }, { x: midX, y: v.top - 4 }],
+      [{ x: midX, y: v.bottom - 16 }, { x: midX, y: v.bottom + 4 }],
+    ];
+    const pair = pairs.find(([inside, outside]) => onFelt(inside) && onFelt(outside));
+    if (!pair) return { covered: true };
+    return { inside: pair[0], outside: pair[1] };
+  });
+  let points = shots?.points ?? await readPoints();
+  if (!points) {
+    await page.waitForTimeout(150);
+    points = await readPoints();
+  }
+  if (!points) {
+    const state = await page.evaluate(() => ({
+      felt: Boolean(document.querySelector(".table-scroll")),
+      shatter: Boolean(document.querySelector("[data-uhoh=shatter]")),
+    }));
+    if (!state.felt) return { ok: false, reason: "The felt is missing." };
+    if (state.shatter) return { ok: false, reason: "The filmed clip fell back to canvas." };
+    return { ok: false, reason: "The filmed clip was gone." };
+  }
+  if (points.covered) return { ok: true, covered: true };
+  const pair = shots ?? await blastShots(page);
+  if (!pair.ok) return pair;
+  const { bare, live } = pair;
+  const deltas = ["inside", "outside"].map((side) => {
+    const point = points[side];
+    const before = rgbAt(bare, point.x, point.y);
+    const after = rgbAt(live, point.x, point.y);
+    // Screen blend can only lift the felt. A sample that gets darker is the
+    // felt texture shifting a pixel between the two shots, not a square.
+    const delta = Math.max(0, after[0] - before[0], after[1] - before[1], after[2] - before[2]);
+    return { side, delta, before, after };
+  });
+  const delta = Math.max(...deltas.map((item) => item.delta));
+  // A real square lifts the felt by well more than this. Four channels is a
+  // one-pixel shift of the cloth between the hidden and shown shots.
+  return { ok: delta <= 8, delta, deltas, points };
+}
+
+function rgbAt(file, x, y) {
+  const result = spawnSync("ffmpeg", ["-v", "error", "-i", file, "-vf", `crop=1:1:${Math.max(0, Math.floor(x))}:${Math.max(0, Math.floor(y))}`, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"], { maxBuffer: 64 });
+  const buf = result.stdout;
+  if (!buf || buf.length < 3) return [0, 0, 0];
+  return [buf[0], buf[1], buf[2]];
 }
 
 async function uiSmoke(origin, outDir = "soak-reports") {
@@ -1373,10 +1930,16 @@ async function uiSmoke(origin, outDir = "soak-reports") {
   });
   const errors = [];
   try {
+    if (process.env.SOAK_FX_ONLY === "1") {
+      const bigScores = await checkBigScores(browser, origin, outDir);
+      return { ok: true, skipped: false, summary: bigScores };
+    }
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
     await page.addInitScript(() => {
       localStorage.clear();
       sessionStorage.clear();
+      window.__errs = [];
+      window.addEventListener("error", (event) => window.__errs.push(String(event.message)));
     });
     page.on("pageerror", (error) => errors.push(String(error)));
     page.on("console", (message) => {
@@ -1431,12 +1994,15 @@ async function uiSmoke(origin, outDir = "soak-reports") {
     const inner = await page.evaluate(auditTable);
     if (!inner.ok) {
       const saved = await saveUiFailure(page, outDir, inner);
-      throw new Error(`Fold inner: ${inner.reason} Screenshot: ${saved.shot} Details: ${saved.dump}`);
+      const body = await page.evaluate(() => ({ text: (document.body?.innerText || "").slice(0, 180), errs: window.__errs || [] })).catch(() => ({}));
+      throw new Error(`Fold inner: ${inner.reason} ${JSON.stringify(body)} page ${errors.slice(-3).join(" | ")} Screenshot: ${saved.shot} Details: ${saved.dump}`);
     }
     const playedSlots = await checkTokenSlots(page, outDir, "4 players after play");
-    const noisy = errors.filter((line) => !/favicon|Failed to load resource/i.test(line));
+    const foldCover = await stressFoldCover(browser, origin);
+    const bigScores = await checkBigScores(browser, origin, outDir);
+    const noisy = errors.filter((line) => !/favicon|Failed to load resource|ResizeObserver loop/i.test(line));
     if (noisy.length > 0) throw new Error(`Console errors: ${noisy.slice(0, 3).join(" | ")}`);
-    return { ok: true, skipped: false, summary: `${slotNotes.join(" | ")}; ${pop.summary}; ${tally.summary}; ${audit.summary}; cover ${cover.summary}; inner ${inner.summary}; ${playedSlots}` };
+    return { ok: true, skipped: false, summary: `${slotNotes.join(" | ")}; ${pop.summary}; ${tally.summary}; ${audit.summary}; cover ${cover.summary}; inner ${inner.summary}; ${playedSlots}; ${foldCover}; ${bigScores}` };
   } finally {
     await browser.close();
   }
@@ -1732,8 +2298,10 @@ function auditTable() {
     }
     const avatar = bar.querySelector(".avatar")?.getBoundingClientRect();
     const col = bar.querySelector(".game-col, .chip-text")?.getBoundingClientRect();
+    const talk = bar.querySelector(".talk-line")?.getBoundingClientRect();
     if (!avatar || !col || avatar.width < 2 || col.width < 2) continue;
-    const content = Math.max(avatar.right, col.right) - Math.min(avatar.left, col.left);
+    const parts = [avatar, col, talk].filter((part) => part && part.width > 2);
+    const content = Math.max(...parts.map((part) => part.right)) - Math.min(...parts.map((part) => part.left));
     if (box.width - content > 36) {
       return {
         ok: false,

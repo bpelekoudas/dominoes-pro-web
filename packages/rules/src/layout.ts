@@ -31,6 +31,8 @@ import { ARM_IDS, openEnds } from "./board.js";
 export const TILE_SHORT = 36;
 export const TILE_LONG = 72;
 export const TILE_GAP = 2;
+/** Unjoined tiles stay this far apart, about 30% of the short side, so a joint is obvious. */
+export const UNJOINED_GAP = Math.round(TILE_SHORT * 0.3);
 /** Clear space between different chains, and between separate runs of one chain. */
 export const ARM_GAP = TILE_SHORT;
 export const END_CAP = 44;
@@ -91,6 +93,8 @@ export interface BoardLayout {
    * Not part of the fit, so a ghost slot does not shrink the chain.
    */
   previews: Partial<Record<ArmId, LayoutBox>>;
+  /** Where each arm stopped. The next tile continues from here. */
+  cursors?: Partial<Record<ArmId, SnakeCursor>>;
 }
 
 interface Occupant {
@@ -157,6 +161,509 @@ function usableLimit(limits?: LayoutLimits): LayoutLimits {
     return DEFAULT_LIMIT;
   }
   return limits;
+}
+
+/** Screen room the next tile has to stay inside, at the camera scale already on screen. */
+export type FitBudget = { scale: number; roomW: number; roomH: number };
+
+let fitBudget: FitBudget | null = null;
+
+/** Lay `board` with turns judged against the felt at `budget`. Tiles already down stay put. */
+export function extendLayoutFitting(
+  previous: BoardLayout | null,
+  board: BoardState,
+  limits: LayoutLimits | undefined,
+  budget: FitBudget | null,
+): BoardLayout {
+  const saved = fitBudget;
+  fitBudget = budget;
+  try {
+    return extendLayout(previous, board, limits);
+  } finally {
+    fitBudget = saved;
+  }
+}
+
+/**
+ * Lay `board`, keeping every tile that was already on `previous`.
+ * A new rectangle can turn the next tile. It cannot move a tile that is down.
+ */
+export function extendLayout(previous: BoardLayout | null, board: BoardState, limits?: LayoutLimits): BoardLayout {
+  if (!board.center || !previous || !previous.tiles.some((tile) => tile.tileId === board.center?.tileId)) {
+    return layoutBoard(board, limits);
+  }
+  const pinned = new Map(previous.tiles.map((tile) => [tile.tileId, tile]));
+  return layoutPinned(board, limits, pinned, previous.cursors);
+}
+
+function layoutPinned(
+  board: BoardState,
+  limits: LayoutLimits | undefined,
+  pinned: ReadonlyMap<string, PlacedTile>,
+  cursors?: BoardLayout["cursors"],
+): BoardLayout {
+  let width = usableLimit(limits).width;
+  let height = usableLimit(limits).height;
+  let last: BoardLayout | null = null;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const layout = withLimit({ width, height, obstacles: limits?.obstacles }, () => layoutBoardNow(board, pinned, cursors));
+    const fixed = pinChain(layout, pinned);
+    if (!layoutOverlaps(fixed)) return fixed;
+    last = fixed;
+    const nextWidth = Math.max(TILE_LONG * 2, width * 0.78);
+    const nextHeight = Math.max(TILE_LONG * 3, height * 0.78);
+    if (nextWidth === width && nextHeight === height) break;
+    width = nextWidth;
+    height = nextHeight;
+  }
+  return last ?? layoutBoard(board, limits);
+}
+
+/** Put every tile that was already down back on its box. */
+function pinChain(layout: BoardLayout, pinned: ReadonlyMap<string, PlacedTile>): BoardLayout {
+  const tiles = layout.tiles.map((tile) => {
+    const held = pinned.get(tile.tileId);
+    return held ? { ...held, arm: tile.arm } : { ...tile };
+  });
+  return { ...layout, tiles };
+}
+
+function outsideLimit(box: LayoutBox): number {
+  const cx = Math.abs(box.x + box.w / 2);
+  const cy = Math.abs(box.y + box.h / 2);
+  return Math.max(0, cx - activeLimit.width / 2) + Math.max(0, cy - activeLimit.height / 2);
+}
+
+/** Put the next tile on the open end. A turn is only for this tile. */
+function seatNewTile(
+  parent: LayoutBox,
+  dir: LayoutDir,
+  isDouble: boolean,
+  placed: readonly LayoutBox[],
+): { box: LayoutBox; dir: LayoutDir } {
+  const order: LayoutDir[] = [];
+  const push = (way: LayoutDir) => {
+    if (!order.includes(way)) order.push(way);
+  };
+  push(dir);
+  push(clockwise(dir));
+  push(clockwise(clockwise(clockwise(dir))));
+  push(opposite(dir));
+  let best: { box: LayoutBox; dir: LayoutDir; score: number } | null = null;
+  for (let index = 0; index < order.length; index += 1) {
+    const way = order[index]!;
+    for (const box of joinedBoxes(parent, dir, way, isDouble)) {
+      if (boxesOverlap(box, parent) || overlapsPlaced(box, placed)) continue;
+      const exits = freeExits(box, way, placed);
+      const score = outsideLimit(box) * 1000 + index * 30 - exits * 80;
+      if (!best || score < best.score) best = { box, dir: way, score };
+    }
+  }
+  if (best) return best;
+  return { box: straightBox(parent, dir, isDouble), dir };
+}
+
+function chainSize(boxes: readonly LayoutBox[]): { w: number; h: number } {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const box of boxes) {
+    minX = Math.min(minX, box.x);
+    minY = Math.min(minY, box.y);
+    maxX = Math.max(maxX, box.x + box.w);
+    maxY = Math.max(maxY, box.y + box.h);
+  }
+  if (!Number.isFinite(minX)) return { w: 0, h: 0 };
+  return { w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) };
+}
+
+function fitsOnFelt(boxes: readonly LayoutBox[]): boolean {
+  if (!fitBudget || !(fitBudget.scale > 0)) return true;
+  const size = chainSize(boxes);
+  return size.w * fitBudget.scale <= fitBudget.roomW + 0.8
+    && size.h * fitBudget.scale <= fitBudget.roomH + 0.8;
+}
+
+function scaleThatFits(boxes: readonly LayoutBox[]): number {
+  if (!fitBudget || !(fitBudget.scale > 0)) return 1;
+  const size = chainSize(boxes);
+  return Math.min(fitBudget.scale, fitBudget.roomW / size.w, fitBudget.roomH / size.h);
+}
+
+/** Short side stays about 18px at this scale. A straight run that would go smaller should turn. */
+const READABLE_SCALE = 18 / TILE_SHORT;
+
+function roomScale(boxes: readonly LayoutBox[]): number {
+  if (!fitBudget || !(fitBudget.roomW > 0) || !(fitBudget.roomH > 0)) return 1;
+  const size = chainSize(boxes);
+  return Math.min(fitBudget.roomW / Math.max(1, size.w), fitBudget.roomH / Math.max(1, size.h));
+}
+
+function counterClockwise(dir: LayoutDir): LayoutDir {
+  return clockwise(clockwise(clockwise(dir)));
+}
+
+function parallelTooClose(box: LayoutBox, placed: readonly LayoutBox[], parent: LayoutBox): boolean {
+  const horizontal = box.w >= box.h;
+  for (const other of placed) {
+    if (other.x === parent.x && other.y === parent.y && other.w === parent.w && other.h === parent.h) continue;
+    if ((other.w >= other.h) !== horizontal) continue;
+    const along = horizontal
+      ? Math.min(box.x + box.w, other.x + other.w) - Math.max(box.x, other.x)
+      : Math.min(box.y + box.h, other.y + other.h) - Math.max(box.y, other.y);
+    if (along < TILE_SHORT * 0.4) continue;
+    if (boxGap(box, other) < TILE_SHORT + TILE_GAP - 1) return true;
+  }
+  return false;
+}
+
+function runway(box: LayoutBox, dir: LayoutDir, placed: readonly LayoutBox[], avoid: readonly LayoutBox[] = []): number {
+  const acc = [...placed, box];
+  let cursor = box;
+  let steps = 0;
+  for (let i = 0; i < 4; i += 1) {
+    const next = straightBox(cursor, dir, false);
+    if (overlapsPlaced(next, acc) || boxesOverlap(next, cursor) || hitsObstacle(next)) break;
+    if (avoid.some((held) => boxesOverlap(next, held))) break;
+    if (!fitsOnFelt([...acc, next])) break;
+    acc.push(next);
+    cursor = next;
+    steps += 1;
+  }
+  return steps;
+}
+
+/** Other arms, plus a tile of air, so this arm turns before it runs into them. */
+function armAir(placed: readonly LayoutBox[], arm: ArmId): LayoutBox[] {
+  const air: LayoutBox[] = [];
+  for (const tile of placed) {
+    const owner = (tile as PlacedTile).arm;
+    if (!owner || owner === arm) continue;
+    air.push({
+      x: tile.x - TILE_SHORT,
+      y: tile.y - TILE_SHORT,
+      w: tile.w + TILE_SHORT * 2,
+      h: tile.h + TILE_SHORT * 2,
+    });
+  }
+  return air;
+}
+
+/** Straight cells the other arms still need. A new tile must not take them. */
+function reservedRunway(
+  cursors: ReadonlyMap<ArmId, SnakeCursor>,
+  arm: ArmId,
+  extra: readonly LayoutBox[],
+): LayoutBox[] {
+  const out: LayoutBox[] = [...extra];
+  for (const [other, cursor] of cursors) {
+    if (other === arm) continue;
+    out.push(straightBox(cursor.box, cursor.dir, false));
+    out.push(bendBox(cursor.box, cursor.dir, clockwise(cursor.dir), false));
+    out.push(bendBox(cursor.box, cursor.dir, counterClockwise(cursor.dir), false));
+    let box = cursor.box;
+    for (let step = 0; step < 3; step += 1) {
+      const next = straightBox(box, cursor.dir, false);
+      out.push(next);
+      box = next;
+    }
+  }
+  return out;
+}
+
+/** A corner's long side faces the new row. The next tile sits on the outer half, a tile plus the gap off the previous row. */
+function outwardStraight(parent: LayoutBox, travel: LayoutDir, isDouble: boolean): LayoutBox {
+  const box = straightBox(parent, travel, isDouble);
+  const facing = (parent as PlacedTile).direction;
+  if (isDouble || !facing || (parent as PlacedTile).arm == null) return box;
+  if (facing === travel || facing === opposite(travel)) return box;
+  const horizontal = travel === "east" || travel === "west";
+  const parentCross = horizontal ? parent.h : parent.w;
+  const childCross = horizontal ? box.h : box.w;
+  if (parentCross <= childCross + 1) return box;
+  const parentLongAcross = horizontal ? parent.w > parent.h : parent.h > parent.w;
+  if (parentLongAcross) return box;
+  const shift = (parentCross - childCross) / 2;
+  if (facing === "south") box.y += shift;
+  else if (facing === "north") box.y -= shift;
+  else if (facing === "east") box.x += shift;
+  else box.x -= shift;
+  return box;
+}
+
+function sameBox(a: LayoutBox, b: LayoutBox): boolean {
+  return Math.abs(a.x - b.x) < 0.5 && Math.abs(a.y - b.y) < 0.5 && a.w === b.w && a.h === b.h;
+}
+
+/** Touches the parent on a real edge, and stays clear of every tile it does not join. */
+function legalJoin(box: LayoutBox, parent: LayoutBox, placed: readonly LayoutBox[]): boolean {
+  if (overlapsPlaced(box, placed) || boxesOverlap(box, parent)) return false;
+  if (boxGap(box, parent) > TILE_GAP + 1) return false;
+  for (const other of placed) {
+    if (sameBox(other, parent)) continue;
+    if (boxGap(box, other) < UNJOINED_GAP - 0.5) return false;
+  }
+  const touchX = Math.min(box.x + box.w, parent.x + parent.w) - Math.max(box.x, parent.x);
+  const touchY = Math.min(box.y + box.h, parent.y + parent.h) - Math.max(box.y, parent.y);
+  return touchX >= TILE_SHORT * 0.5 || touchY >= TILE_SHORT * 0.5;
+}
+
+/**
+ * The open side beside the spinner. One short side deep, so the drop target
+ * is a real socket and the other arms can still turn without zooming under 18px.
+ */
+function emptySideCap(center: LayoutBox, dir: LayoutDir): LayoutBox {
+  const depth = TILE_SHORT;
+  if (dir === "west") return { x: center.x - TILE_GAP - depth, y: center.y, w: depth, h: center.h };
+  if (dir === "east") return { x: center.x + center.w + TILE_GAP, y: center.y, w: depth, h: center.h };
+  if (dir === "north") return { x: center.x, y: center.y - TILE_GAP - depth, w: center.w, h: depth };
+  return { x: center.x, y: center.y + center.h + TILE_GAP, w: center.w, h: depth };
+}
+
+type Seat = { box: LayoutBox; dir: LayoutDir; opening: boolean };
+
+/**
+ * The next tile runs straight until it would leave the felt, then corners
+ * into the open side and the following tiles run back. A cell that covers
+ * another tile, or that does not touch its parent, is not a candidate.
+ * Returns null when nothing legal fits at the current scale.
+ */
+function inOwnHalf(box: LayoutBox, arm: ArmId, center: LayoutBox): boolean {
+  const midX = center.x + center.w / 2;
+  const midY = center.y + center.h / 2;
+  const cx = box.x + box.w / 2;
+  const cy = box.y + box.h / 2;
+  if (arm === "west") return cx <= midX + 1;
+  if (arm === "east") return cx >= midX - 1;
+  if (arm === "north") return cy <= midY + 1;
+  return cy >= midY - 1;
+}
+
+function seatOnFelt(
+  parent: LayoutBox,
+  travel: LayoutDir,
+  isDouble: boolean,
+  placed: readonly LayoutBox[],
+  lockStraight: boolean,
+  avoid: readonly LayoutBox[] = [],
+  nextDouble = false,
+  doubleInTwo = false,
+  home?: ArmId,
+  center?: LayoutBox,
+): Seat | null {
+  const straight = outwardStraight(parent, travel, isDouble);
+  const doubleClears = (box: LayoutBox, dir: LayoutDir) => {
+    if (nextDouble) {
+      const follower = straightBox(box, dir, true);
+      return legalJoin(follower, box, [...placed, box]) && fitsOnFelt([...placed, box, follower]);
+    }
+    if (!doubleInTwo) return true;
+    const step = straightBox(box, dir, false);
+    if (!legalJoin(step, box, [...placed, box])) return false;
+    const follower = straightBox(step, dir, true);
+    return legalJoin(follower, step, [...placed, box, step]);
+  };
+  const hasExit = (box: LayoutBox, dir: LayoutDir) => {
+    const around = [...placed, box];
+    const open = (next: LayoutBox) => legalJoin(next, box, around) && avoid.every((held) => !boxesOverlap(next, held));
+    if (open(straightBox(box, dir, false))) return true;
+    for (const way of [clockwise(dir), counterClockwise(dir), opposite(dir)]) {
+      if (open(bendBox(box, dir, way, false))) return true;
+    }
+    return false;
+  };
+  if (
+    !lockStraight
+    && legalJoin(straight, parent, placed)
+    && !hitsObstacle(straight)
+    && avoid.every((held) => !boxesOverlap(straight, held))
+    && fitsOnFelt([...placed, straight])
+    && doubleClears(straight, travel)
+    && hasExit(straight, travel)
+    && roomScale([...placed, straight]) >= READABLE_SCALE - 0.02
+  ) {
+    return { box: straight, dir: travel, opening: false };
+  }
+
+  type Candidate = { box: LayoutBox; dir: LayoutDir; opening: boolean; slide: number };
+  const candidates: Candidate[] = [];
+  const consider = (way: LayoutDir, opening: boolean, reach: number, asDouble: boolean) => {
+    const base = way === travel
+      ? (asDouble ? straightBox(parent, travel, true) : straight)
+      : bendBox(parent, travel, way, asDouble);
+    const axis = way === "east" || way === "west" ? "y" : "x";
+    const steps = reach === 0 ? [0] : [];
+    if (reach > 0) {
+      for (let delta = -reach; delta <= reach; delta += 4) steps.push(delta);
+    }
+    for (const delta of steps) {
+      const box = delta === 0 ? base : { ...base, [axis]: base[axis] + delta };
+      if (!legalJoin(box, parent, placed)) continue;
+      candidates.push({ box, dir: way, opening: opening && way !== travel, slide: Math.abs(delta) });
+    }
+  };
+  const rank = (pool: readonly Candidate[], requireFelt: boolean): Candidate | null => {
+    let best: Candidate | null = null;
+    let bestScore = -Infinity;
+    for (const candidate of pool) {
+      const onFelt = fitsOnFelt([...placed, candidate.box]);
+      const clear = avoid.every((held) => !boxesOverlap(candidate.box, held));
+      const leaveDir = candidate.opening ? opposite(travel) : candidate.dir;
+      const exits = hasExit(candidate.box, leaveDir);
+      if (requireFelt && (!onFelt || !clear || !exits)) continue;
+      const gapped = !candidate.opening || !parallelTooClose(candidate.box, placed, parent);
+      const open = runway(
+        candidate.box,
+        candidate.opening ? opposite(travel) : candidate.dir,
+        placed,
+        avoid,
+      );
+      const readable = roomScale([...placed, candidate.box]) >= READABLE_SCALE - 0.02;
+      const score = (exits ? 1e10 : 0)
+        + (readable ? 5e9 : 0)
+        + (clear ? 1e9 : 0)
+        + (hitsObstacle(candidate.box) ? 0 : 1e8)
+        + (onFelt ? 1e7 : 0)
+        + (doubleClears(candidate.box, candidate.opening ? opposite(travel) : candidate.dir) ? 1e6 : 0)
+        + (gapped ? 1e5 : 0)
+        + (candidate.opening ? 0 : 1e4)
+        + (home && center && inOwnHalf(candidate.box, home, center) ? 1e3 : 0)
+        + open * 1e2
+        + scaleThatFits([...placed, candidate.box]) * 10
+        - candidate.slide;
+      if (score > bestScore) {
+        best = candidate;
+        bestScore = score;
+      }
+    }
+    return best;
+  };
+  const ways: LayoutDir[] = lockStraight
+    ? [travel]
+    : [travel, clockwise(travel), counterClockwise(travel), opposite(travel)];
+  for (const way of ways) consider(way, way !== travel, way === travel && !lockStraight ? 0 : 16, lockStraight && way === travel);
+  if (lockStraight) consider(travel, false, 40, true);
+  let best = rank(candidates, true);
+  if (!best && lockStraight) {
+    consider(clockwise(travel), true, TILE_LONG, false);
+    consider(counterClockwise(travel), true, TILE_LONG, false);
+    best = rank(candidates, true);
+  }
+  if (!best && !lockStraight) {
+    for (const way of ways) consider(way, way !== travel, TILE_LONG, false);
+    best = rank(candidates, true);
+  }
+  if (best) return { box: best.box, dir: best.dir, opening: best.opening };
+  // Nothing on the felt. The caller zooms and asks again. At a tiny scale
+  // every legal cell counts as on the felt, so this still never overlaps.
+  if (fitBudget && fitBudget.scale <= 0.08) {
+    const open = candidates.filter((candidate) => {
+      if (!avoid.every((held) => !boxesOverlap(candidate.box, held))) return false;
+      const leave = candidate.opening ? opposite(travel) : candidate.dir;
+      return hasExit(candidate.box, leave);
+    });
+    const outside = rank(open, false);
+    if (outside) return { box: outside.box, dir: outside.dir, opening: outside.opening };
+    // Last attached cell. Still misses every placed tile. The join may be a
+    // few pixels looser than a normal edge, which stays inside the connect check.
+    let loose: Seat | null = null;
+    let looseGap = Infinity;
+    for (const [w, h, dir] of [
+      [straight.w, straight.h, travel],
+      [straight.h, straight.w, clockwise(travel)],
+    ] as const) {
+      for (let dx = -TILE_LONG * 4; dx <= TILE_LONG * 4; dx += 2) {
+        for (let dy = -TILE_LONG * 4; dy <= TILE_LONG * 4; dy += 2) {
+          const box = { x: parent.x + dx, y: parent.y + dy, w, h };
+          if (!legalJoin(box, parent, placed)) continue;
+          if (avoid.some((held) => boxesOverlap(box, held))) continue;
+          const gap = boxGap(box, parent);
+          if (gap > TILE_GAP + 6 || gap >= looseGap) continue;
+          const touchX = Math.min(box.x + box.w, parent.x + parent.w) - Math.max(box.x, parent.x);
+          const touchY = Math.min(box.y + box.h, parent.y + parent.h) - Math.max(box.y, parent.y);
+          if (touchX < TILE_SHORT * 0.45 && touchY < TILE_SHORT * 0.45) continue;
+          if (!hasExit(box, dir)) continue;
+          loose = { box, dir, opening: dir !== travel };
+          looseGap = gap;
+        }
+      }
+    }
+    if (loose) return loose;
+  }
+  return null;
+}
+
+/** Lower the scale until a legal cell fits. Never returns a covering tile. */
+function seatZoomed(
+  parent: LayoutBox,
+  travel: LayoutDir,
+  isDouble: boolean,
+  placed: readonly LayoutBox[],
+  lockStraight: boolean,
+  avoid: readonly LayoutBox[] = [],
+  nextDouble = false,
+  doubleInTwo = false,
+  home?: ArmId,
+  center?: LayoutBox,
+): Seat | null {
+  if (!fitBudget) {
+    return seatOnFelt(parent, travel, isDouble, placed, lockStraight, avoid, nextDouble, doubleInTwo, home, center);
+  }
+  const saved = { ...fitBudget };
+  let scale = saved.scale;
+  try {
+    for (let attempt = 0; attempt < 16; attempt += 1) {
+      fitBudget = { scale, roomW: saved.roomW, roomH: saved.roomH };
+      const choice = seatOnFelt(parent, travel, isDouble, placed, lockStraight, avoid, nextDouble, doubleInTwo, home, center);
+      if (choice) return choice;
+      scale *= 0.88;
+    }
+    fitBudget = { scale: 0.05, roomW: saved.roomW, roomH: saved.roomH };
+    return seatOnFelt(parent, travel, isDouble, placed, lockStraight, avoid, nextDouble, doubleInTwo, home, center);
+  } finally {
+    fitBudget = saved;
+  }
+}
+
+function freeExits(box: LayoutBox, dir: LayoutDir, placed: readonly LayoutBox[]): number {
+  let open = 0;
+  for (const way of [dir, clockwise(dir), clockwise(clockwise(clockwise(dir))), opposite(dir)]) {
+    const next = straightBox(box, way, false);
+    if (!overlapsPlaced(next, placed) && !boxesOverlap(next, box)) open += 1;
+  }
+  return open;
+}
+
+function joinedBoxes(parent: LayoutBox, dir: LayoutDir, way: LayoutDir, isDouble: boolean): LayoutBox[] {
+  const base = isDouble || way === dir ? straightBox(parent, way, isDouble) : bendBox(parent, dir, way, isDouble);
+  if (isDouble) return [base];
+  const boxes = [base];
+  const axis = way === "east" || way === "west" ? "y" : "x";
+  for (let delta = -TILE_LONG; delta <= TILE_LONG; delta += 2) {
+    if (delta === 0) continue;
+    const slid = { ...base, [axis]: base[axis] + delta };
+    const across = axis === "y"
+      ? Math.min(parent.y + parent.h, slid.y + slid.h) - Math.max(parent.y, slid.y)
+      : Math.min(parent.x + parent.w, slid.x + slid.w) - Math.max(parent.x, slid.x);
+    if (across >= TILE_SHORT * 0.5) boxes.push(slid);
+  }
+  return boxes;
+}
+
+function resumeCursor(prev: SnakeCursor | null, laid: PlacedTile, arm: ArmId, isDouble: boolean): SnakeCursor {
+  const turned = prev != null && laid.direction !== prev.dir;
+  return {
+    box: laid,
+    dir: laid.direction,
+    row: turned ? (prev?.row ?? 0) + 1 : (prev?.row ?? 0),
+    line: acrossCenter(laid, arm),
+    run: prev && !turned ? prev.run + 1 : 1,
+    opening: turned && !isDouble,
+    full: prev?.full ?? 0,
+    fromDouble: isDouble && turned,
+    column: false,
+  };
 }
 
 export function layoutBoard(board: BoardState, limits?: LayoutLimits): BoardLayout {
@@ -1685,26 +2192,59 @@ function rebalanceLayout(board: BoardState, failed: BoardLayout): BoardLayout {
   for (const end of openEnds(board)) {
     if (end.id !== "west" && end.id !== "east" && end.id !== "north" && end.id !== "south") continue;
     const cursor = cursors.get(end.id);
-    const cap = cursor ? { ...cursor.box } : capOnCenter(center, end.id);
+    const cap = cursor ? { ...cursor.box } : emptySideCap(center, end.id);
     ends.push({ ...cap, id: end.id, match: end.match, scorePips: end.scorePips });
   }
   return { tiles, ends, fit: fitAround([...tiles, ...ends]), previews: {} };
 }
 
-function layoutBoardNow(board: BoardState): BoardLayout {
+function layoutBoardNow(
+  board: BoardState,
+  pinned?: ReadonlyMap<string, PlacedTile> | null,
+  priorCursors?: BoardLayout["cursors"],
+): BoardLayout {
   if (!board.center) {
     return { tiles: [], ends: [], fit: { x: -40, y: -40, w: 80, h: 80 }, previews: {} };
   }
 
-  const center = centerBox(board.center);
-  const tiles: PlacedTile[] = [centerTile(board.center, center)];
+  const heldCenter = pinned?.get(board.center.tileId);
+  const center = heldCenter
+    ? { x: heldCenter.x, y: heldCenter.y, w: heldCenter.w, h: heldCenter.h }
+    : centerBox(board.center);
+  const tiles: PlacedTile[] = [heldCenter ? { ...heldCenter, arm: null } : centerTile(board.center, center)];
   const placed: LayoutBox[] = [center];
+  if (pinned) {
+    for (const tile of pinned.values()) {
+      if (tile.tileId === board.center.tileId) continue;
+      placed.push(tile);
+    }
+  }
   const cursors = new Map<ArmId, SnakeCursor>();
   // Openings of arms not drawn yet. A column must not sit on one.
   const reserved = new Map<ArmId, LayoutBox>();
+  const spinner = board.center.low === board.center.high;
   for (const arm of LAY_ORDER) {
     const first = board.arms[arm][0];
     if (first) reserved.set(arm, openingBox(center, arm, first));
+    else if (spinner) reserved.set(arm, emptySideCap(center, arm));
+  }
+  if (pinned) {
+    for (const arm of LAY_ORDER) {
+      const saved = priorCursors?.[arm];
+      let seeded: SnakeCursor | null = null;
+      for (const tile of board.arms[arm]) {
+        const held = pinned.get(tile.tileId);
+        if (!held) break;
+        seeded = resumeCursor(seeded, { ...held, arm }, arm, isDoubleTile(tile));
+      }
+      if (
+        saved && seeded
+        && Math.abs(saved.box.x - seeded.box.x) < 1
+        && Math.abs(saved.box.y - seeded.box.y) < 1
+      ) {
+        cursors.set(arm, saved);
+      } else if (seeded) cursors.set(arm, seeded);
+    }
   }
 
   // Centre arms first, so a side snake can cross the open felt without
@@ -1715,26 +2255,152 @@ function layoutBoardNow(board: BoardState): BoardLayout {
     if (!first) continue;
     reserved.delete(arm);
     const blockers = () => [...placed, ...reserved.values()];
-    const opening = clearStep(
-      snakeStep(
-        first,
-        { box: center, dir: arm, row: 0, line: 0, run: 0, opening: false, fromDouble: false, column: false, full: 0 },
+    const heldFirst = pinned?.get(first.tileId);
+    if (heldFirst) {
+      const laid = { ...heldFirst, arm };
+      tiles.push(laid);
+      placed.push(laid);
+      let cursor = resumeCursor(null, laid, arm, isDoubleTile(first));
+      for (let index = 1; index < chain.length; index += 1) {
+        const tile = chain[index]!;
+        const held = pinned?.get(tile.tileId);
+        if (held) {
+          const next = { ...held, arm };
+          tiles.push(next);
+          placed.push(next);
+          cursor = resumeCursor(cursor, next, arm, isDoubleTile(tile));
+          continue;
+        }
+        const saved = index === chain.length - 1 ? priorCursors?.[arm] : undefined;
+        const from = saved && Math.abs(saved.box.x - cursor.box.x) < 1 && Math.abs(saved.box.y - cursor.box.y) < 1 ? saved : cursor;
+        const feltChoice = fitBudget
+          ? seatZoomed(
+            from.box,
+            from.opening ? travelDir(arm, Math.max(1, from.row)) : from.dir,
+            isDoubleTile(tile),
+            placed,
+            isDoubleTile(tile) || from.fromDouble,
+            reservedRunway(cursors, arm, [...reserved.values(), ...armAir(placed, arm)]),
+            index + 1 < chain.length && isDoubleTile(chain[index + 1]!),
+            index + 2 < chain.length && isDoubleTile(chain[index + 2]!),
+            arm,
+            center,
+          )
+          : null;
+        const choice = feltChoice
+          ? {
+            box: feltChoice.box,
+            dir: feltChoice.dir,
+            row: from.row + (feltChoice.opening ? 1 : 0),
+            line: from.line,
+            run: feltChoice.opening ? 1 : from.run + 1,
+            opening: false,
+            fromDouble: false,
+            column: false,
+            nextDir: feltChoice.opening ? opposite(from.opening ? travelDir(arm, Math.max(1, from.row)) : from.dir) : feltChoice.dir,
+          }
+          : (() => {
+            const stepped = clearStep(
+              snakeStep(tile, from, arm, center, chain.slice(index), placed, false),
+              from.box,
+              isDoubleTile(tile),
+              blockers(),
+            );
+            const seated = seatNewTile(from.box, from.dir, isDoubleTile(tile), placed);
+            const missesSocket = (box: LayoutBox) => [...reserved.values()].every((held) => !boxesOverlap(box, held));
+            const steppedClear = legalJoin(stepped.box, from.box, placed) && missesSocket(stepped.box);
+            const seatedClear = legalJoin(seated.box, from.box, placed) && missesSocket(seated.box);
+            if (steppedClear) return stepped;
+            if (!seatedClear) return null;
+            return {
+              box: seated.box,
+              dir: seated.dir,
+              row: from.row,
+              line: from.line,
+              run: seated.dir === from.dir ? from.run + 1 : 1,
+              opening: seated.dir !== from.dir,
+              fromDouble: false,
+              column: false,
+            };
+          })();
+        if (!choice) break;
+        const next = toTile(tile, choice.box, choice.dir, arm);
+        if (fitBudget) (next as PlacedTile & { join?: LayoutBox }).join = from.box;
+        tiles.push(next);
+        placed.push(next);
+        const resumeDir = "nextDir" in choice && choice.nextDir ? choice.nextDir : choice.dir;
+        cursor = {
+          box: next,
+          dir: resumeDir,
+          row: choice.row,
+          line: choice.line,
+          run: choice.run,
+          opening: choice.opening,
+          fromDouble: choice.fromDouble,
+          column: choice.column,
+          full: cursor.row === 0 && choice.row === 0 && choice.dir === arm && !isDoubleTile(tile)
+            ? cursor.full + 1
+            : cursor.full,
+        };
+      }
+      cursors.set(arm, cursor);
+      continue;
+    }
+    const feltOpen = pinned && fitBudget
+      ? seatZoomed(
+        center,
+        arm,
+        isDoubleTile(first),
+        placed,
+        isDoubleTile(first),
+        reservedRunway(cursors, arm, [...reserved.values(), ...armAir(placed, arm)]),
+        chain.length > 1 && isDoubleTile(chain[1]!),
+        chain.length > 2 && isDoubleTile(chain[2]!),
         arm,
         center,
-        chain,
-        placed,
-        true,
-      ),
-      center,
-      isDoubleTile(first),
-      blockers(),
-    );
+      )
+      : null;
+    const looseOpen = seatNewTile(center, arm, isDoubleTile(first), placed);
+    const looseOk = legalJoin(looseOpen.box, center, placed)
+      && [...reserved.values()].every((held) => !boxesOverlap(looseOpen.box, held));
+    const opening = feltOpen
+      ? {
+        box: feltOpen.box,
+        dir: feltOpen.dir,
+        row: 0,
+        line: 0,
+        run: 1,
+        opening: false,
+        fromDouble: false,
+        column: false,
+        full: 1,
+        resume: feltOpen.opening ? opposite(arm) : feltOpen.dir,
+      }
+      : pinned && looseOk
+      ? { ...looseOpen, row: 0, line: 0, run: 1, opening: false, fromDouble: false, column: false, full: 1 }
+      : pinned
+      ? null
+      : clearStep(
+        snakeStep(
+          first,
+          { box: center, dir: arm, row: 0, line: 0, run: 0, opening: false, fromDouble: false, column: false, full: 0 },
+          arm,
+          center,
+          chain,
+          placed,
+          true,
+        ),
+        center,
+        isDoubleTile(first),
+        blockers(),
+      );
+    if (!opening) continue;
     const laid = toTile(first, opening.box, opening.dir, arm);
     tiles.push(laid);
     placed.push(laid);
     let cursor: SnakeCursor = {
       box: laid,
-      dir: opening.dir,
+      dir: "resume" in opening && opening.resume ? opening.resume : opening.dir,
       row: opening.row,
       line: opening.line,
       run: opening.run,
@@ -1745,6 +2411,49 @@ function layoutBoardNow(board: BoardState): BoardLayout {
     };
     for (let index = 1; index < chain.length; index += 1) {
       const tile = chain[index]!;
+      if (fitBudget) {
+        const from = cursor;
+        const feltChoice = seatZoomed(
+          from.box,
+          from.opening ? travelDir(arm, Math.max(1, from.row)) : from.dir,
+          isDoubleTile(tile),
+          placed,
+          isDoubleTile(tile) || from.fromDouble,
+          reservedRunway(cursors, arm, [...reserved.values(), ...armAir(placed, arm)]),
+          index + 1 < chain.length && isDoubleTile(chain[index + 1]!),
+          index + 2 < chain.length && isDoubleTile(chain[index + 2]!),
+          arm,
+          center,
+        );
+        const stepped = clearStep(
+          snakeStep(tile, from, arm, center, chain.slice(index), placed, false),
+          from.box,
+          isDoubleTile(tile),
+          blockers(),
+        );
+        const missesSocket = (box: LayoutBox) => [...reserved.values()].every((held) => !boxesOverlap(box, held));
+        const choice = feltChoice
+          ? { box: feltChoice.box, dir: feltChoice.dir, row: from.row, line: from.line, run: from.run + 1, opening: false, fromDouble: false, column: false }
+          : legalJoin(stepped.box, from.box, placed) && missesSocket(stepped.box)
+            ? stepped
+            : null;
+        if (!choice) break;
+        const next = toTile(tile, choice.box, choice.dir, arm);
+        tiles.push(next);
+        placed.push(next);
+        cursor = {
+          box: next,
+          dir: choice.dir,
+          row: choice.row,
+          line: choice.line,
+          run: choice.run,
+          opening: choice.opening,
+          fromDouble: choice.fromDouble,
+          column: choice.column,
+          full: cursor.full,
+        };
+        continue;
+      }
       const choice = clearStep(
         snakeStep(tile, cursor, arm, center, chain.slice(index), placed, false),
         cursor.box,
@@ -1775,7 +2484,7 @@ function layoutBoardNow(board: BoardState): BoardLayout {
   for (const end of openEnds(board)) {
     if (end.id !== "west" && end.id !== "east" && end.id !== "north" && end.id !== "south") continue;
     const cursor = cursors.get(end.id);
-    const cap = cursor ? { ...cursor.box } : capOnCenter(center, end.id);
+    const cap = cursor ? { ...cursor.box } : emptySideCap(center, end.id);
     ends.push({ ...cap, id: end.id, match: end.match, scorePips: end.scorePips });
   }
 
@@ -1798,7 +2507,9 @@ function layoutBoardNow(board: BoardState): BoardLayout {
     previews[end.id] = preview;
   }
 
-  return { tiles, ends, fit: fitAround([...tiles, ...ends]), previews };
+  const savedCursors: NonNullable<BoardLayout["cursors"]> = {};
+  for (const [arm, cursor] of cursors) savedCursors[arm] = cursor;
+  return { tiles, ends, fit: fitAround([...tiles, ...ends]), previews, cursors: savedCursors };
 }
 
 /**
@@ -2338,10 +3049,6 @@ function fits(
   return true;
 }
 
-function sameBox(a: LayoutBox, b: LayoutBox): boolean {
-  return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
-}
-
 function extents(isDouble: boolean): { along: number; across: number } {
   return isDouble
     ? { along: TILE_SHORT, across: TILE_LONG }
@@ -2519,6 +3226,74 @@ export function insidePhone(box: LayoutBox): boolean {
 
 export function insideHard(box: LayoutBox): boolean {
   return insideRect(box, HARD_WIDTH, HARD_HEIGHT);
+}
+
+function halfBoxes(tile: PlacedTile): { start: LayoutBox; end: LayoutBox } {
+  const horizontal = tile.orientation === "horizontal" || tile.w + 0.01 >= tile.h;
+  if (horizontal) {
+    const w = tile.w / 2;
+    return {
+      start: { x: tile.x, y: tile.y, w, h: tile.h },
+      end: { x: tile.x + w, y: tile.y, w, h: tile.h },
+    };
+  }
+  const h = tile.h / 2;
+  return {
+    start: { x: tile.x, y: tile.y, w: tile.w, h },
+    end: { x: tile.x, y: tile.y + h, w: tile.w, h },
+  };
+}
+
+function joinScore(a: LayoutBox, b: LayoutBox): { gap: number; along: number } {
+  const xOverlap = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+  const yOverlap = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  const gapX = Math.max(a.x - (b.x + b.w), b.x - (a.x + a.w), 0);
+  const gapY = Math.max(a.y - (b.y + b.h), b.y - (a.y + a.h), 0);
+  // A real join has a small gap on one axis and overlap on the other.
+  const along = gapX > 1 && gapY > 1 ? 0 : Math.max(xOverlap, yOverlap, 0);
+  return { gap: Math.hypot(gapX, gapY), along };
+}
+
+/**
+ * Pips in the half of `tile` that sits against `toward`.
+ * `a` is the left half of a horizontal tile and the top half of a vertical one.
+ * A double's long side meets the neighbor with both halves, which show the same pip.
+ */
+export function halfFacing(tile: PlacedTile, toward: LayoutBox): number {
+  if (tile.a === tile.b) return tile.a;
+  const halves = halfBoxes(tile);
+  const start = joinScore(halves.start, toward);
+  const end = joinScore(halves.end, toward);
+  if (Math.abs(start.gap - end.gap) < 0.75) return start.along >= end.along ? tile.a : tile.b;
+  return start.gap < end.gap ? tile.a : tile.b;
+}
+
+/**
+ * The half that touches the tile it was played on shows that open pip.
+ * Checked for the first tile of every arm, tiles after a turn, and doubles.
+ * The matched pip is walked from the spinner face, not from the stored inward
+ * field, so a swap in both places cannot hide itself.
+ */
+export function adjacentHalvesMatch(board: BoardState, layout: BoardLayout): boolean {
+  if (!board.center) return layout.tiles.length === 0;
+  const byId = new Map(layout.tiles.map((tile) => [tile.tileId, tile]));
+  const center = byId.get(board.center.tileId);
+  if (!center) return false;
+  const face = (arm: (typeof ARM_IDS)[number]) =>
+    arm === "west" || arm === "north" ? board.center!.westValue : board.center!.eastValue;
+  for (const arm of ARM_IDS) {
+    let parent: PlacedTile = center;
+    let match = face(arm);
+    for (const tile of board.arms[arm]) {
+      const placed = byId.get(tile.tileId);
+      if (!placed) return false;
+      if (tile.low !== match && tile.high !== match) return false;
+      if (halfFacing(placed, parent) !== match) return false;
+      match = tile.low === tile.high ? tile.low : tile.low === match ? tile.high : tile.low;
+      parent = placed;
+    }
+  }
+  return true;
 }
 
 function insideRect(box: LayoutBox, width: number, height: number): boolean {

@@ -9,6 +9,7 @@ import { motionMs } from "../../rules/src/motion.js";
 import { demoAward, demoRequested, FxGallery, fxGalleryRequested, UhOhPreview } from "./moment.js";
 import { cuesForPlay, cuesForTurn } from "./cues";
 import { primeMusic } from "./music";
+import { warmVideoFx } from "./fx.js";
 import { isMuted, playCues, preloadSounds, setMuted, unlockSound } from "./sound";
 import { Domino, Hand, Table } from "./table";
 import { MatchCardFrame } from "./match-card-frame";
@@ -19,6 +20,7 @@ import { ArcadeHome, MenuDemo, QuickWait, Splash, menuDemoRequested, reducedMoti
 import { shouldAskAge } from "./home-model";
 import { hintText, markHint, playHint } from "./play-hints";
 import { scoreHintChoice, setScoreHintChoice, showScoreNumbers, type ScoreHintChoice } from "./score-hints";
+import { scoreMathOn, viewerTierId, visibleOpenEquation } from "./score-math";
 import { AvatarFace, BotBadge, cpuSkill } from "./avatars";
 import { PlayerCardLayer, requestSeatCard } from "./player-card";
 import { CheckoutBanner, useMatchCosmetics } from "./store";
@@ -184,6 +186,7 @@ export function App() {
     const unlock = () => {
       unlockSound();
       primeMusic();
+      warmVideoFx();
     };
     window.addEventListener("pointerdown", unlock, { once: true });
     return () => window.removeEventListener("pointerdown", unlock);
@@ -321,7 +324,7 @@ export function App() {
           onBoard={() => account.showBoard("rating")}
           onLook={() => account.openSheet("look")}
           onRefresh={() => void account.refresh()}
-          onPreview={scoreMathOn() ? () => setPreview(true) : null}
+          onPreview={scoreMathOn(account.user?.tierId) ? () => setPreview(true) : null}
           introBusy={splash}
           needsAge={shouldAskAge({
             hasAccount: Boolean(account.user),
@@ -888,6 +891,7 @@ export function Game({
           winnerIds={view.lastHand.winnerIds}
           awards={view.lastHand.leftoverAwards}
           reduced={win.reduced}
+          showMath={scoreMathOn(viewerTierId(view))}
         />
       ) : null}
       <WinnerPopLayer view={view} stage={win.stage} reduced={win.reduced} frozenAt={win.frozenAt} />
@@ -1288,7 +1292,7 @@ function YardPile({
 }
 
 function StatusLine({ view }: { view: PlayerView }) {
-  const math = scoreMathOn() && view.openEquation ? view.openEquation.replaceAll(" ", "") : null;
+  const math = visibleOpenEquation(view.openEquation, viewerTierId(view));
   if (!math) return null;
   return (
     <p className="status-line" data-phase={view.phase}>
@@ -1376,10 +1380,6 @@ function LeaveIcon() {
       <path d="M10 12h8M15 8.5 18.5 12 15 15.5" />
     </svg>
   );
-}
-
-function scoreMathOn(): boolean {
-  return window.__UHOH__?.showScoreMath !== false;
 }
 
 /** Extra time for a big score holds the clock at a full turn, then it counts down. */
