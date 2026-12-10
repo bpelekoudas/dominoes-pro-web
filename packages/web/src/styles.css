@@ -417,27 +417,6 @@ input {
 .opponent-chip[data-edge="right"] .stack-meta { align-items: flex-end; }
 .stack-badge .seat-pips { position: static; transform: none; left: auto; right: auto; bottom: auto; margin-top: 1px; }
 .stack-badge .cpu-tag { display: none; }
-.stack-badge .talk-line {
-  position: static;
-  left: auto;
-  right: auto;
-  top: auto;
-  bottom: auto;
-  transform: none;
-  display: block;
-  width: auto;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-height: 16px;
-  margin-top: 2px;
-  white-space: nowrap;
-}
-.opponent-chip[data-edge="right"] .stack-badge .talk-line,
-.opponent-chip[data-edge="top"] .stack-badge .talk-line {
-  left: auto;
-  right: 0;
-}
 .hand-tray > .opponent-chip[data-edge="right"] {
   position: absolute;
   top: 2px;
@@ -752,7 +731,7 @@ input {
 }
 .chip-meta strong { color: var(--gold); font-size: 0.75rem; font-variant-numeric: tabular-nums; }
 .away { font-style: normal; color: var(--muted); }
-/* Talk stays inside the badge. It does not hang over the chain. */
+/* Quips sit in the dark gutter beside the badge. They do not cover the score or the felt. */
 .talk-line,
 .talk-bubble {
   position: absolute;
@@ -790,6 +769,117 @@ input {
 }
 @media (prefers-reduced-motion: reduce) {
   .talk-line, .talk-bubble { animation: none; }
+}
+/* A quip is a wrapping bubble in the dark chrome, aimed at the badge.
+   The badge keeps its score. The bubble stays off the felt. */
+.opponent-chip .talk-line,
+.you-float .talk-line {
+  position: static;
+  left: auto;
+  right: auto;
+  top: auto;
+  bottom: auto;
+  transform: none;
+  flex: 1 1 auto;
+  align-self: center;
+  min-width: 0;
+  width: auto;
+  max-width: none;
+  height: auto;
+  max-height: none;
+  margin: 0;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  display: block;
+  line-height: 1.2;
+}
+.corner-bar .opponent-chip:has(.talk-line) {
+  max-width: calc(50% - 3px);
+  flex: 1 1 0;
+  align-items: center;
+}
+.opponent-chip .stack-badge,
+.opponent-chip .token-slot { flex: none; }
+.opponent-chip[data-edge="top"] .talk-line { order: -1; }
+/* East's bubble wraps above that badge and stops at the badge column,
+   so it cannot reach the timer. You's line is its own row under the HUD. */
+.hand-tray:has(.opponent-chip[data-edge="right"] .talk-line) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 10.5rem);
+  align-items: start;
+}
+.hand-tray:has(.opponent-chip[data-edge="right"] .talk-line) > .opponent-chip {
+  position: relative;
+  top: auto;
+  right: auto;
+  display: grid;
+  grid-template-columns: auto auto;
+  grid-column: 2;
+  grid-row: 1;
+  justify-self: end;
+  align-self: end;
+  justify-content: end;
+  align-items: end;
+  width: min(100%, 10.5rem);
+  max-width: 10.5rem;
+  margin: 0;
+  z-index: 1;
+}
+.hand-tray:has(.opponent-chip[data-edge="right"] .talk-line) > .opponent-chip .talk-line {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  order: 0;
+  width: auto;
+  max-width: 10.5rem;
+  flex: none;
+}
+.hand-tray:has(.opponent-chip[data-edge="right"] .talk-line) > .opponent-chip .token-slot,
+.hand-tray:has(.opponent-chip[data-edge="right"] .talk-line) > .opponent-chip .stack-badge {
+  grid-row: 2;
+}
+.hand-tray:has(.opponent-chip[data-edge="right"] .talk-line) > .tray-notices {
+  grid-column: 1;
+  grid-row: 1;
+  height: auto;
+  min-height: 0;
+  max-height: none;
+  padding: 0 6px 0 2px;
+  overflow: visible;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: flex-start;
+}
+.hand-tray:has(.opponent-chip[data-edge="right"] .talk-line) > .tray-row {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+.tray-notices:has(.talk-line) {
+  flex-wrap: wrap;
+  height: auto;
+  max-height: none;
+  overflow: visible;
+  align-items: center;
+  align-content: flex-start;
+}
+.you-float:has(.talk-line) { display: contents; }
+.tray-notices > .talk-line,
+.you-float:has(.talk-line) .talk-line {
+  order: 5;
+  flex: 1 0 100%;
+  align-self: stretch;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 2px;
+}
+.hand-tray:has(.opponent-chip[data-edge="right"] .talk-line) .your-turn,
+.hand-tray:has(.opponent-chip[data-edge="right"] .talk-line) .turn-bar,
+.hand-tray:has(.opponent-chip[data-edge="right"] .talk-line) .status-line {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+  max-width: none;
 }
 .tray-notices {
   display: flex;
@@ -1065,7 +1155,7 @@ input {
   inset: -4px;
 }
 .end-cap.hot { box-shadow: inset 0 0 0 3px var(--gold); }
-.end-cap.aim { box-shadow: inset 0 0 0 4px var(--gold), 0 0 0 6px rgba(213, 163, 54, 0.55); }
+.end-cap.aim { box-shadow: inset 0 0 0 4px var(--gold); }
 .table-scroll.drop-ready { box-shadow: inset 0 0 0 3px var(--gold); }
 .actions { display: grid; gap: 8px; }
 .hand-tray {
@@ -4364,7 +4454,7 @@ html[data-feel-cues~="lead-change"] .seat-chip[data-feel="score"] .chip-name { c
   .play-actions .profile-chip.compact .rank-number { text-overflow: ellipsis; }
   .you-float { flex: 0 1 auto; min-width: 0; }
   .you-float .chip-meta .rank-line { display: none; }
-  .you-float .seat-chip { max-width: min(52vw, 176px); }
+  .you-float .seat-chip { flex: none; max-width: min(52vw, 176px); }
   .tray-notices .seat-chip { max-width: min(52vw, 176px); }
   .turn-bar { width: 44px; }
   .your-turn { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
