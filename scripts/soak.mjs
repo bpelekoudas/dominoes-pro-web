@@ -31,7 +31,7 @@ function artifactDir() {
   throw new Error("No writable artifacts directory. Set SOAK_ARTIFACTS.");
 }
 
-const STILL = ".hand-tile,.bone-pile,.hand-tray{animation:none !important;transition:none !important}";
+const STILL = ".hand-tile,.bone-pile,.hand-tray{animation:none !important;transition:none !important}.table-scroll{animation:none !important}";
 const HIDE_CHROME = `[data-uhoh=title],[data-uhoh=impact],.score-pop{visibility:hidden !important}${STILL}`;
 const HIDE_BLAST = `${HIDE_CHROME}[data-uhoh=blast]{display:none !important}`;
 
@@ -1762,7 +1762,70 @@ async function captureBlast(page, file, { hide, sentinels }) {
   return false;
 }
 
+// Fire, glass, and the other heavy bursts shake .table-scroll for 400ms.
+// The seam photos are taken while that shake is still running. The cloth
+// moves between the hidden shot and the shown shot, so a sample on the
+// steep edge of the felt reads a different green. The tray does not shake,
+// which is why the outside pixel stays #2a2a2a. Screen blend cannot darken
+// a channel, and the failing sample's red dropped, so that shift is the
+// moving cloth, not a box painted by the clip. Hold the table still before
+// measuring the rect and before either photo.
+async function restTable(page) {
+  await page.evaluate(() => {
+    // The mask is a circle that is clear past 62% of the corner radius
+    // (~0.44 of the box). A sample just past that fade is cloth the circle
+    // does not paint. On a phone the box is wider than the felt, so the old
+    // edge pair falls off the cloth, or onto the tray once the shake shifts
+    // the box. The corner of the felt is still inside that box, which is
+    // where a square edge would show.
+    window.__clipSeamPoint = (blast, felt) => {
+      const v = blast.getBoundingClientRect();
+      const f = felt.getBoundingClientRect();
+      const cx = (v.left + v.right) / 2;
+      const cy = (v.top + v.bottom) / 2;
+      const size = Math.max(v.width, v.height);
+      // 62% of the corner radius is ~0.44 of the box. Stay just past that fade.
+      const clear = size * 0.46;
+      const onFelt = (point) => point.x > f.left + 4 && point.x < f.right - 4 && point.y > f.top + 4 && point.y < f.bottom - 4;
+      const cloth = (point) => {
+        const hit = document.elementFromPoint(point.x, point.y);
+        if (!hit || !hit.closest(".table-scroll")) return false;
+        if (hit.closest(".board-tile, .domino, .end-cap, .hand-tile, .edge, .cam-edge, .ghost-slot, .seat-chip, .talk-line")) return false;
+        return true;
+      };
+      const midX = Math.min(f.right - 6, Math.max(f.left + 6, cx));
+      const midY = Math.min(f.bottom - 6, Math.max(f.top + 6, cy));
+      const pairs = [
+        [{ x: v.left + 16, y: midY }, { x: v.left - 4, y: midY }],
+        [{ x: v.right - 16, y: midY }, { x: v.right + 4, y: midY }],
+        [{ x: midX, y: v.top + 16 }, { x: midX, y: v.top - 4 }],
+        [{ x: midX, y: v.bottom - 16 }, { x: midX, y: v.bottom + 4 }],
+      ];
+      const found = pairs.find(([inside, outside]) => onFelt(inside) && onFelt(outside) && cloth(inside) && cloth(outside));
+      if (found) return { inside: found[0], outside: found[1] };
+      const xs = [f.left + 14, (f.left + f.right) / 2, f.right - 14];
+      for (let y = f.top + 12; y < f.bottom - 12; y += 16) {
+        for (const x of xs) {
+          const point = { x, y };
+          if (!onFelt(point) || !cloth(point)) continue;
+          if (point.x <= v.left + 8 || point.x >= v.right - 8 || point.y <= v.top + 8 || point.y >= v.bottom - 8) continue;
+          if (Math.hypot(point.x - cx, point.y - cy) <= clear) continue;
+          return { inside: point, corner: true };
+        }
+      }
+      return { covered: true };
+    };
+    if (document.getElementById("soak-rest-table")) return;
+    const style = document.createElement("style");
+    style.id = "soak-rest-table";
+    style.textContent = ".table-scroll{animation:none !important;}";
+    document.head.appendChild(style);
+  });
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
 async function blastShots(page) {
+  await restTable(page);
   const geometry = await page.evaluate(() => {
     const video = document.querySelector("[data-uhoh=blast-video]");
     const blast = document.querySelector("[data-uhoh=blast]");
@@ -1775,19 +1838,7 @@ async function blastShots(page) {
     const tray = document.querySelector(".hand-tray");
     const trayBox = tray ? tray.getBoundingClientRect() : null;
     const sentinels = trayBox ? [Math.round(trayBox.left + 8), Math.round(trayBox.right - 8)].map((x) => ({ x, y: Math.round(trayBox.bottom - 3) })) : [];
-    const v = blast.getBoundingClientRect();
-    const f = felt.getBoundingClientRect();
-    const midX = Math.min(f.right - 6, Math.max(f.left + 6, (v.left + v.right) / 2));
-    const midY = Math.min(f.bottom - 6, Math.max(f.top + 6, (v.top + v.bottom) / 2));
-    const onFelt = (point) => point.x > f.left + 2 && point.x < f.right - 2 && point.y > f.top + 2 && point.y < f.bottom - 2;
-    const pairs = [
-      [{ x: v.left + 16, y: midY }, { x: v.left - 4, y: midY }],
-      [{ x: v.right - 16, y: midY }, { x: v.right + 4, y: midY }],
-      [{ x: midX, y: v.top + 16 }, { x: midX, y: v.top - 4 }],
-      [{ x: midX, y: v.bottom - 16 }, { x: midX, y: v.bottom + 4 }],
-    ];
-    const found = pairs.find(([inside, outside]) => onFelt(inside) && onFelt(outside));
-    return { rects, sentinels, points: found ? { inside: found[0], outside: found[1] } : { covered: true } };
+    return { rects, sentinels, points: window.__clipSeamPoint(blast, felt) };
   });
   if (!geometry) return { ok: false, reason: "The filmed clip was gone." };
   const stamp = Date.now();
@@ -1850,25 +1901,13 @@ function blankShot(file, view) {
 }
 
 async function feltSeam(page, shots = null) {
+  await restTable(page);
   const readPoints = () => page.evaluate(() => {
     const video = document.querySelector("[data-uhoh=blast-video]");
     const blast = document.querySelector("[data-uhoh=blast]");
     const felt = document.querySelector(".table-scroll");
     if (!(video instanceof HTMLVideoElement) || !(blast instanceof HTMLElement) || !felt) return null;
-    const v = blast.getBoundingClientRect();
-    const f = felt.getBoundingClientRect();
-    const midX = Math.min(f.right - 6, Math.max(f.left + 6, (v.left + v.right) / 2));
-    const midY = Math.min(f.bottom - 6, Math.max(f.top + 6, (v.top + v.bottom) / 2));
-    const onFelt = (point) => point.x > f.left + 2 && point.x < f.right - 2 && point.y > f.top + 2 && point.y < f.bottom - 2;
-    const pairs = [
-      [{ x: v.left + 16, y: midY }, { x: v.left - 4, y: midY }],
-      [{ x: v.right - 16, y: midY }, { x: v.right + 4, y: midY }],
-      [{ x: midX, y: v.top + 16 }, { x: midX, y: v.top - 4 }],
-      [{ x: midX, y: v.bottom - 16 }, { x: midX, y: v.bottom + 4 }],
-    ];
-    const pair = pairs.find(([inside, outside]) => onFelt(inside) && onFelt(outside));
-    if (!pair) return { covered: true };
-    return { inside: pair[0], outside: pair[1] };
+    return window.__clipSeamPoint(blast, felt);
   });
   let points = shots?.points ?? await readPoints();
   if (!points) {
@@ -1888,18 +1927,24 @@ async function feltSeam(page, shots = null) {
   const pair = shots ?? await blastShots(page);
   if (!pair.ok) return pair;
   const { bare, live } = pair;
-  const deltas = ["inside", "outside"].map((side) => {
+  const sides = points.outside ? ["inside", "outside"] : ["inside"];
+  const deltas = sides.map((side) => {
     const point = points[side];
     const before = rgbAt(bare, point.x, point.y);
     const after = rgbAt(live, point.x, point.y);
-    // Screen blend can only lift the felt. A sample that gets darker is the
-    // felt texture shifting a pixel between the two shots, not a square.
-    const delta = Math.max(0, after[0] - before[0], after[1] - before[1], after[2] - before[2]);
+    // The table is held still, so the cloth pixel should match. A square
+    // either lifts a channel (screen blend) or replaces the cloth (a black
+    // frame read as a box). Either one moves a channel by more than this.
+    const delta = Math.max(
+      Math.abs(after[0] - before[0]),
+      Math.abs(after[1] - before[1]),
+      Math.abs(after[2] - before[2]),
+    );
     return { side, delta, before, after };
   });
   const delta = Math.max(...deltas.map((item) => item.delta));
-  // A real square lifts the felt by well more than this. Four channels is a
-  // one-pixel shift of the cloth between the hidden and shown shots.
+  // A real square moves the cloth by well more than this. With the shake
+  // frozen, a one-pixel camera slip stays under it.
   return { ok: delta <= 8, delta, deltas, points };
 }
 
