@@ -22,7 +22,10 @@ Paste these in the Render service. Do not commit the values.
 | --- | --- |
 | `SESSION_SECRET` | Signing the login cookie. Recommended on Render. |
 | `GOOGLE_CLIENT_ID` | Sign in with Google |
+| `GOOGLE_IOS_CLIENT_ID` | Native iOS Google Sign-In. The website does not need this |
 | `APPLE_CLIENT_ID` | Sign in with Apple (the Services ID) |
+| `APPLE_BUNDLE_ID` | Native iOS Sign in with Apple audience. Use `com.uhohdominoes.app` |
+| `APPLE_NATIVE_SIGNIN` | Set to `1` to use the default bundle id when `APPLE_BUNDLE_ID` is empty |
 | `APPLE_TEAM_ID` | Sign in with Apple |
 | `APPLE_KEY_ID` | Sign in with Apple |
 | `APPLE_PRIVATE_KEY` | Sign in with Apple (the whole `.p8` PEM, including the BEGIN and END lines) |
@@ -46,7 +49,9 @@ The server checks Google's signed ID token. It does not need a client secret for
 2. Register the domain `uhohdominoes.com` and set the return URL to `https://uhohdominoes.com/`. That is the exact `redirectURI` the page sends.
 3. Create a Sign in with Apple key. The key id is `APPLE_KEY_ID`. The team id is `APPLE_TEAM_ID`. Download the `.p8` file once and paste its PEM text into `APPLE_PRIVATE_KEY`.
 
-All four values have to be present or the server sends no Apple client id and the button stays off the sheet. Set them and the button comes back on the next page load. This version checks Apple's ID token with Apple's public keys. The private key is stored so the setup is complete; it is not written to the log. The Apple routes stay on the server either way.
+All four values have to be present or the server sends no Apple client id and the website button stays off the sheet. Set them and the button comes back on the next page load. This version checks Apple's ID token with Apple's public keys. The private key is stored so the setup is complete; it is not written to the log. The Apple routes stay on the server either way.
+
+The iOS app uses native Sign in with Apple. Those tokens have audience `com.uhohdominoes.app`. Set `APPLE_BUNDLE_ID` or `APPLE_NATIVE_SIGNIN=1` so the native sheet can show Apple while the website button stays hidden. Native Google sign-in uses the system account picker, not a WebView. See [docs/MOBILE_APPS.md](docs/MOBILE_APPS.md).
 
 ## Email (Resend)
 

@@ -497,6 +497,22 @@ export class Store {
         coins INTEGER NOT NULL,
         created_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS iap_events (
+        event_id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        transaction_id TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS iap_purchases (
+        transaction_id TEXT PRIMARY KEY,
+        event_id TEXT,
+        user_id TEXT NOT NULL,
+        product_id TEXT NOT NULL,
+        lookup_key TEXT NOT NULL,
+        coins INTEGER NOT NULL,
+        store TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS pulses (
         day TEXT NOT NULL,
         name TEXT NOT NULL,

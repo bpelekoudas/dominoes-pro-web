@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { appleSignInEnabled, prefersRedirectSignIn } from "./auth-surface";
+import {
+  appleSignInEnabled,
+  appleSignInVisible,
+  googleSignInUsesNative,
+  prefersRedirectSignIn,
+} from "./auth-surface";
 
 describe("sign-in surface", () => {
   it("uses a redirect on iPhone Safari and in a home-screen app", () => {
@@ -16,6 +21,26 @@ describe("sign-in surface", () => {
     expect(appleSignInEnabled("")).toBe(false);
     expect(appleSignInEnabled("   ")).toBe(false);
     expect(appleSignInEnabled("com.example.service")).toBe(true);
+  });
+
+  it("keeps Apple off the website until a Services ID is set, and shows it on native iOS when the bundle id is on", () => {
+    expect(
+      appleSignInVisible({ appleClientId: null, nativeIos: false, appleNativeEnabled: true }),
+    ).toBe(false);
+    expect(
+      appleSignInVisible({ appleClientId: "com.uhoh.service", nativeIos: false, appleNativeEnabled: false }),
+    ).toBe(true);
+    expect(
+      appleSignInVisible({ appleClientId: null, nativeIos: true, appleNativeEnabled: false }),
+    ).toBe(false);
+    expect(
+      appleSignInVisible({ appleClientId: null, nativeIos: true, appleNativeEnabled: true }),
+    ).toBe(true);
+  });
+
+  it("uses native Google sign-in only inside the Capacitor shell", () => {
+    expect(googleSignInUsesNative(true)).toBe(true);
+    expect(googleSignInUsesNative(false)).toBe(false);
   });
 
   it("keeps the popup on Android Chrome in a normal tab", () => {

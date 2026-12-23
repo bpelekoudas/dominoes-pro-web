@@ -2,8 +2,9 @@ import { App } from "@capacitor/app";
 import { Browser } from "@capacitor/browser";
 import { SplashScreen } from "@capacitor/splash-screen";
 import { StatusBar, Style } from "@capacitor/status-bar";
-import { PRODUCTION_ORIGIN, roomFromDeepLink } from "./origins";
+import { PRODUCTION_ORIGIN, emailTokenFromDeepLink, roomFromDeepLink } from "./origins";
 import {
+  announceEmailToken,
   announceOpenRoom,
   installNativeNetwork,
   isNativeShell,
@@ -46,6 +47,11 @@ async function paintNativeChrome(): Promise<void> {
 async function bindDeepLinks(): Promise<void> {
   const open = (url: string | undefined) => {
     if (!url) return;
+    const emailToken = emailTokenFromDeepLink(url);
+    if (emailToken) {
+      announceEmailToken(emailToken);
+      return;
+    }
     const code = roomFromDeepLink(url);
     if (code) announceOpenRoom(code);
   };

@@ -18,8 +18,6 @@ const config: CapacitorConfig = {
     allowNavigation: [
       "uhohdominoes.com",
       "www.uhohdominoes.com",
-      "checkout.stripe.com",
-      "billing.stripe.com",
       "accounts.google.com",
       "appleid.apple.com",
     ],
@@ -54,6 +52,14 @@ const config: CapacitorConfig = {
       style: "DARK",
       backgroundColor: "#121212",
       overlaysWebView: true,
+    },
+    SocialLogin: {
+      providers: {
+        google: true,
+        facebook: false,
+        apple: false,
+        twitter: false,
+      },
     },
   },
 };

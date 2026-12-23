@@ -7,5 +7,10 @@
 	<array>
 		<string>applinks:uhohdominoes.com</string>
 	</array>
+	<!-- Enable Sign in with Apple on the App ID after the Apple Developer account is active. -->
+	<key>com.apple.developer.applesignin</key>
+	<array>
+		<string>Default</string>
+	</array>
 </dict>
 </plist>

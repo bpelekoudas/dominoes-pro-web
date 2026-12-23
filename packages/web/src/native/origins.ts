@@ -46,6 +46,28 @@ const ROOM_PATH = /^\/r\/([A-Za-z0-9]{4,8})\/?$/;
 const ROOM_CODE = /^[A-Za-z0-9]{4,8}$/;
 
 /** Friend invite links: https://uhohdominoes.com/r/CODE, ?room=, or uhohdominoes://r/CODE. */
+/** Email magic links opened from the native shell: uhohdominoes://signin?email-token=… */
+export function emailTokenFromDeepLink(raw: string): string | null {
+  const text = raw.trim();
+  if (!text) return null;
+  try {
+    const url = new URL(text);
+    const token = url.searchParams.get("email-token");
+    if (token && token.length >= 20) return token;
+  } catch {
+    const match = /[?&]email-token=([^&]+)/.exec(text);
+    if (match?.[1]) {
+      try {
+        const token = decodeURIComponent(match[1]);
+        if (token.length >= 20) return token;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
 export function roomFromDeepLink(raw: string): string | null {
   const text = raw.trim();
   if (!text) return null;

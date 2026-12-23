@@ -8,8 +8,10 @@ import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import {
   Accounts,
   APPLE_STATE_COOKIE,
+  appleBundleIdFromEnv,
   appleConfigFromEnv,
   appleStateCookie,
+  googleIosClientIdFromEnv,
   bridgeCookie,
   magicLinkDevMode,
   readCookie,
@@ -30,6 +32,8 @@ import { aliasRedirect, canonicalPage, publicBase, PUBLISHED_ORIGINS, withCanoni
 import { nativeCorsHeaders, nativeShellOrigin } from "./native-origin.js";
 import { cleanPulseNote, pulseName } from "./pulse.js";
 import { CoinShop, shopFromEnv, WEBHOOK_PATH } from "./stripe-shop.js";
+import { NATIVE_STORE_MESSAGE } from "./coins.js";
+import { IAP_WEBHOOK_PATH, NativeShop, iapFromEnv } from "./iap-shop.js";
 import {
   accountEmails,
   adminDeniedMessage,
@@ -66,6 +70,8 @@ export interface AppOptions {
   serveWeb?: boolean;
   /** Tests pass a shop. Production builds one from the environment. */
   shop?: CoinShop;
+  /** Tests pass a native IAP shop. Production builds one from the environment. */
+  iap?: NativeShop;
   /** Tests only. Registers a route that throws, so the error log can be checked. */
   faultProbe?: boolean;
 }
@@ -85,7 +91,9 @@ export async function createApp(options: AppOptions = {}) {
     new Accounts(store, {
       secret: loadSessionSecret(dataDir),
       googleClientId: process.env.GOOGLE_CLIENT_ID ?? null,
+      googleIosClientId: googleIosClientIdFromEnv(),
       apple: appleConfigFromEnv(),
+      appleBundleId: appleBundleIdFromEnv(),
       resendApiKey: process.env.RESEND_API_KEY ?? null,
       emailFrom: process.env.EMAIL_FROM ?? null,
       devMagicLink: !(process.env.RESEND_API_KEY && process.env.EMAIL_FROM) && magicLinkDevMode(),
@@ -98,6 +106,15 @@ export async function createApp(options: AppOptions = {}) {
       secretKey: process.env.VITEST === "true" ? null : process.env.STRIPE_SECRET_KEY,
       webhookSecret: process.env.VITEST === "true" ? null : process.env.STRIPE_WEBHOOK_SECRET,
     }));
+  const iap =
+    options.iap ??
+    iapFromEnv(store, {
+      iosKey: process.env.VITEST === "true" ? null : process.env.REVENUECAT_IOS_API_KEY,
+      androidKey: process.env.VITEST === "true" ? null : process.env.REVENUECAT_ANDROID_API_KEY,
+      secretKey: process.env.VITEST === "true" ? null : process.env.REVENUECAT_SECRET_KEY,
+      webhookAuth: process.env.VITEST === "true" ? null : process.env.REVENUECAT_WEBHOOK_AUTH,
+      webhookSigningSecret: process.env.VITEST === "true" ? null : process.env.REVENUECAT_WEBHOOK_SIGNING_SECRET,
+    });
   const hub = new Hub(
     store,
     20_000,
@@ -127,7 +144,7 @@ export async function createApp(options: AppOptions = {}) {
   app.removeContentTypeParser("application/json");
   app.addContentTypeParser("application/json", { parseAs: "buffer" }, (request, body, done) => {
     const raw = Buffer.isBuffer(body) ? body : Buffer.from(body);
-    if (requestPath(request.url) === WEBHOOK_PATH) {
+    if (requestPath(request.url) === WEBHOOK_PATH || requestPath(request.url) === IAP_WEBHOOK_PATH) {
       done(null, raw);
       return;
     }
@@ -215,6 +232,11 @@ export async function createApp(options: AppOptions = {}) {
       publicUrl,
       googleClientId: auth.googleClientId,
       appleClientId: auth.appleClientId,
+      appleNativeEnabled: auth.appleNativeEnabled,
+      googleIosClientId: auth.googleIosClientId,
+      revenueCatIosKey: publicEnv("REVENUECAT_IOS_API_KEY"),
+      revenueCatAndroidKey: publicEnv("REVENUECAT_ANDROID_API_KEY"),
+      nativeIapOpen: iap.open,
     })};\n`;
   });
 
@@ -471,7 +493,7 @@ export async function createApp(options: AppOptions = {}) {
       email: body.email ?? "",
       currentUserId: current?.id ?? null,
       ip: request.ip || "unknown",
-      origin: pageOrigin(request),
+      origin: nativeShellOrigin(request.headers.origin) ? "uhohdominoes://signin" : pageOrigin(request),
       age13: body.age13 === true,
     });
     if (!result.ok) {
@@ -675,8 +697,19 @@ export async function createApp(options: AppOptions = {}) {
     return shop.catalog();
   });
 
+  app.get("/api/shop/native", async (request, reply) => {
+    const user = accounts.userFromCookieHeader(request.headers.cookie);
+    if (!user) return reply.code(401).send({ error: "Sign in to open the store." });
+    return iap.catalog();
+  });
+
+  app.get("/api/shop/native/status", async () => iap.statusReport());
+
   app.post("/api/shop/checkout", async (request, reply) => {
     if (!originOk(request)) return reply.code(403).send({ error: "That request came from somewhere else." });
+    if (nativeShellOrigin(request.headers.origin)) {
+      return reply.code(403).send({ error: NATIVE_STORE_MESSAGE });
+    }
     const user = accounts.userFromCookieHeader(request.headers.cookie);
     if (!user) return reply.code(401).send({ error: "Sign in or continue as a guest, then buy Gold Bones." });
     const body = (request.body ?? {}) as { lookupKey?: unknown };
@@ -686,11 +719,40 @@ export async function createApp(options: AppOptions = {}) {
     return { url: result.url };
   });
 
+  app.post("/api/shop/iap", async (request, reply) => {
+    if (!originOk(request)) return reply.code(403).send({ error: "That request came from somewhere else." });
+    const user = accounts.userFromCookieHeader(request.headers.cookie);
+    if (!user) return reply.code(401).send({ error: "Sign in or continue as a guest, then buy Gold Bones." });
+    const body = (request.body ?? {}) as { productId?: unknown; transactionId?: unknown };
+    const productId = typeof body.productId === "string" ? body.productId : "";
+    const transactionId = typeof body.transactionId === "string" ? body.transactionId : "";
+    const result = await iap.fulfill(user.id, productId, transactionId);
+    if (!result.ok) return reply.code(result.status).send({ error: result.error });
+    return { goldBones: result.goldBones, granted: result.granted };
+  });
+
+  app.post("/api/shop/iap/restore", async (request, reply) => {
+    if (!originOk(request)) return reply.code(403).send({ error: "That request came from somewhere else." });
+    const user = accounts.userFromCookieHeader(request.headers.cookie);
+    if (!user) return reply.code(401).send({ error: "Sign in or continue as a guest, then buy Gold Bones." });
+    const result = await iap.restore(user.id);
+    if (!result.ok) return reply.code(result.status).send({ error: result.error });
+    return { goldBones: result.goldBones, granted: result.granted };
+  });
+
   app.post(WEBHOOK_PATH, async (request, reply) => {
     const signature = request.headers["stripe-signature"];
     const header = Array.isArray(signature) ? signature[0] : signature;
     if (!Buffer.isBuffer(request.body)) return reply.code(400).send({ error: "The signature did not match." });
     const result = shop.receive(request.body, header);
+    return reply.code(result.status).send(result.body);
+  });
+
+  app.post(IAP_WEBHOOK_PATH, async (request, reply) => {
+    const authorization = headerValue(request.headers.authorization);
+    const signature = headerValue(request.headers["x-revenuecat-webhook-signature"]);
+    if (!Buffer.isBuffer(request.body)) return reply.code(400).send({ error: "The signature did not match." });
+    const result = iap.receive(request.body, authorization, signature);
     return reply.code(result.status).send(result.body);
   });
 
@@ -996,6 +1058,16 @@ function pageOrigin(request: FastifyRequest): string {
       host: requestHost(request),
     }) || `${request.protocol}://${requestHost(request)}`
   );
+}
+
+function publicEnv(name: string): string | null {
+  const value = process.env[name]?.trim() ?? "";
+  return value || null;
+}
+
+function headerValue(value: string | string[] | undefined): string | undefined {
+  if (Array.isArray(value)) return value[0];
+  return value;
 }
 
 function scoreMathOn(): boolean {

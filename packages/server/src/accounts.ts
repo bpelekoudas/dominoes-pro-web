@@ -43,13 +43,21 @@ export interface AccountOptions {
   secret: string;
   now?: () => Date;
   googleClientId?: string | null;
+  /** Extra Google audiences. Native iOS tokens may use the iOS client id. */
+  googleClientIds?: string[] | null;
   apple?: AppleConfig | null;
+  /**
+   * Native Sign in with Apple uses the bundle id as the token audience.
+   * Web stays hidden until the Services ID and the rest of AppleConfig are set.
+   */
+  appleBundleId?: string | null;
+  googleIosClientId?: string | null;
   resendApiKey?: string | null;
   emailFrom?: string | null;
   /** When Resend is unset, return the link and log it so a test table can sign in. */
   devMagicLink?: boolean;
-  verifyGoogle?: (idToken: string, clientId: string) => Promise<VerifiedIdentity>;
-  verifyApple?: (idToken: string, clientId: string) => Promise<VerifiedIdentity>;
+  verifyGoogle?: (idToken: string, audience: string | string[]) => Promise<VerifiedIdentity>;
+  verifyApple?: (idToken: string, audience: string | string[]) => Promise<VerifiedIdentity>;
   sendEmail?: (to: string, link: string) => Promise<void>;
 }
 
@@ -63,22 +71,47 @@ export const APPLE_STATE_COOKIE = "uhoh_apple_state";
 const googleKeys = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"));
 const appleKeys = createRemoteJWKSet(new URL("https://appleid.apple.com/auth/keys"));
 
-export async function verifyGoogleIdToken(idToken: string, clientId: string): Promise<VerifiedIdentity> {
+export async function verifyGoogleIdToken(idToken: string, audience: string | string[]): Promise<VerifiedIdentity> {
   const { payload } = await jwtVerify(idToken, googleKeys, {
-    audience: clientId,
+    audience,
     issuer: ["https://accounts.google.com", "accounts.google.com"],
   });
   if (!payload.sub) throw new Error("Google token has no subject.");
   return { sub: payload.sub, email: typeof payload.email === "string" ? payload.email : null };
 }
 
-export async function verifyAppleIdToken(idToken: string, clientId: string): Promise<VerifiedIdentity> {
+export async function verifyAppleIdToken(idToken: string, audience: string | string[]): Promise<VerifiedIdentity> {
   const { payload } = await jwtVerify(idToken, appleKeys, {
-    audience: clientId,
+    audience,
     issuer: "https://appleid.apple.com",
   });
   if (!payload.sub) throw new Error("Apple token has no subject.");
   return { sub: payload.sub, email: typeof payload.email === "string" ? payload.email : null };
+}
+
+export const DEFAULT_APPLE_BUNDLE_ID = "com.uhohdominoes.app";
+
+export function appleBundleIdFromEnv(env: NodeJS.ProcessEnv = process.env): string | null {
+  const explicit = env.APPLE_BUNDLE_ID?.trim() ?? "";
+  if (explicit) return explicit;
+  const flag = (env.APPLE_NATIVE_SIGNIN ?? "").trim().toLowerCase();
+  if (flag === "1" || flag === "true" || flag === "on" || flag === "yes") return DEFAULT_APPLE_BUNDLE_ID;
+  return null;
+}
+
+export function googleIosClientIdFromEnv(env: NodeJS.ProcessEnv = process.env): string | null {
+  return env.GOOGLE_IOS_CLIENT_ID?.trim() || null;
+}
+
+export function googleAudiences(clientId: string | null | undefined, extra: Array<string | null | undefined> = []): string[] {
+  const ids = [clientId, ...extra]
+    .map((value) => value?.trim() ?? "")
+    .filter((value, index, all) => value.length > 0 && all.indexOf(value) === index);
+  return ids;
+}
+
+export function appleAudiences(servicesId: string | null | undefined, bundleId: string | null | undefined): string[] {
+  return googleAudiences(servicesId, [bundleId]);
 }
 
 export function scoreMathEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -197,11 +230,29 @@ export class Accounts {
     this.now = options.now ?? (() => new Date());
   }
 
-  config(): { googleClientId: string | null; appleClientId: string | null } {
+  config(): {
+    googleClientId: string | null;
+    appleClientId: string | null;
+    appleNativeEnabled: boolean;
+    googleIosClientId: string | null;
+  } {
     return {
       googleClientId: this.options.googleClientId?.trim() || null,
       appleClientId: this.options.apple?.clientId ?? null,
+      appleNativeEnabled: Boolean(this.options.appleBundleId?.trim()),
+      googleIosClientId: this.options.googleIosClientId?.trim() || null,
     };
+  }
+
+  googleAudienceList(): string[] {
+    return googleAudiences(this.options.googleClientId, [
+      this.options.googleIosClientId,
+      ...(this.options.googleClientIds ?? []),
+    ]);
+  }
+
+  appleAudienceList(): string[] {
+    return appleAudiences(this.options.apple?.clientId, this.options.appleBundleId);
   }
 
   createGuest(
@@ -310,12 +361,12 @@ export class Accounts {
     confirm: boolean,
     age13: boolean | null = null,
   ): Promise<SignInResult> {
-    const clientId = this.options.googleClientId?.trim();
-    if (!clientId) return { outcome: "not-configured", error: "Google sign-in is not configured yet." };
+    const audiences = this.googleAudienceList();
+    if (audiences.length === 0) return { outcome: "not-configured", error: "Google sign-in is not configured yet." };
     if (!idToken) return { outcome: "invalid", error: "Google did not send a sign-in." };
     try {
       const verify = this.options.verifyGoogle ?? verifyGoogleIdToken;
-      const identity = await verify(idToken, clientId);
+      const identity = await verify(idToken, audiences.length === 1 ? audiences[0]! : audiences);
       return this.finishIdentity({
         provider: "google",
         subject: identity.sub,
@@ -335,11 +386,12 @@ export class Accounts {
     confirm: boolean,
     age13: boolean | null = null,
   ): Promise<SignInResult> {
-    if (!this.options.apple) return { outcome: "not-configured", error: "Apple sign-in is not configured yet." };
+    const audiences = this.appleAudienceList();
+    if (audiences.length === 0) return { outcome: "not-configured", error: "Apple sign-in is not configured yet." };
     if (!idToken) return { outcome: "invalid", error: "Apple did not send a sign-in." };
     try {
       const verify = this.options.verifyApple ?? verifyAppleIdToken;
-      const identity = await verify(idToken, this.options.apple.clientId);
+      const identity = await verify(idToken, audiences.length === 1 ? audiences[0]! : audiences);
       return this.finishIdentity({
         provider: "apple",
         subject: identity.sub,
@@ -382,7 +434,7 @@ export class Accounts {
       created_at: stamp,
       age_ok: 1,
     });
-    const link = `${input.origin.replace(/\/$/, "")}/?email-token=${encodeURIComponent(token)}`;
+    const link = magicLinkUrl(input.origin, token);
     const sender = this.options.sendEmail ?? (this.options.resendApiKey && this.options.emailFrom ? this.resend.bind(this) : null);
     if (sender) {
       try {
@@ -575,7 +627,7 @@ export class Accounts {
         from,
         to: [to],
         subject: "Your Uh Oh Dominoes sign-in link",
-        text: `Tap this link to sign in. It works once and expires in 15 minutes.\n\n${link}\n`,
+        text: magicLinkEmailText(link),
       }),
     });
     if (!response.ok) throw new Error("Email was refused.");
@@ -586,6 +638,20 @@ function nameFromEmail(email: string | null): string {
   const local = email?.split("@")[0]?.replace(/[^a-zA-Z0-9 ]/g, " ").trim() || "Player";
   const name = cleanName(local.slice(0, 16)) ?? "Player";
   return blockedSpeech(name) ? "Player" : name;
+}
+
+export function magicLinkUrl(origin: string, token: string): string {
+  const base = origin.replace(/\/$/, "");
+  const encoded = encodeURIComponent(token);
+  if (base.startsWith("uhohdominoes://")) return `${base}?email-token=${encoded}`;
+  return `${base}/?email-token=${encoded}`;
+}
+
+export function magicLinkEmailText(link: string): string {
+  const fallback = link.startsWith("uhohdominoes://")
+    ? `\n\nIf the app does not open: https://uhohdominoes.com/?email-token=${new URL(link).searchParams.get("email-token") ?? ""}`
+    : "";
+  return `Tap this link to sign in. It works once and expires in 15 minutes.\n\n${link}${fallback}\n`;
 }
 
 export function appleConfigFromEnv(env: NodeJS.ProcessEnv = process.env): AppleConfig | null {

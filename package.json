@@ -47,6 +47,9 @@
     "@capacitor/haptics": "^8.0.3",
     "@capacitor/ios": "^8.7.2",
     "@capacitor/splash-screen": "^8.0.3",
-    "@capacitor/status-bar": "^8.0.5"
+    "@capacitor/status-bar": "^8.0.5",
+    "@capawesome/capacitor-apple-sign-in": "^0.1.5",
+    "@capgo/capacitor-social-login": "^8.7.13",
+    "@revenuecat/purchases-capacitor": "^15.5.0"
   }
 }
