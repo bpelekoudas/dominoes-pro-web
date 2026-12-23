@@ -16,6 +16,7 @@ import { DailyHome } from "./daily";
 import { PlayerHome, QuickFormatToggle } from "./home-screen";
 import { readQuickFormat, seriesForFormat, writeQuickFormat, type QuickFormat } from "./quick-format";
 import { InstallHint } from "./install-hint";
+import { onOpenRoom } from "./native/runtime";
 
 type BoneyardMode = "draw_one" | "draw_until";
 type SeriesLength = 3 | 5 | 7;
@@ -141,6 +142,7 @@ export function ArcadeHome({
   const [difficulty, setDifficulty] = useState<Difficulty>("medium");
   const [quickSize, setQuickSize] = useState<QuickSize>(4);
   const [code, setCode] = useState(presetCode);
+  useEffect(() => onOpenRoom((next) => setCode(next)), []);
   const [sheet, setSheet] = useState<Sheet>(forced);
   const [guide, setGuide] = useState(false);
   const [guideStep, setGuideStep] = useState(0);

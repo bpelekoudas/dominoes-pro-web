@@ -130,15 +130,20 @@ export function readCookie(header: string | undefined, name: string): string | n
   return null;
 }
 
-export function sessionCookie(token: string, secure: boolean, maxAge: number): string {
+export function sessionCookie(
+  token: string,
+  secure: boolean,
+  maxAge: number,
+  sameSite: "Lax" | "None" = "Lax",
+): string {
   const parts = [
     `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
     "Path=/",
     "HttpOnly",
-    "SameSite=Lax",
+    `SameSite=${sameSite}`,
     `Max-Age=${maxAge}`,
   ];
-  if (secure) parts.push("Secure");
+  if (secure || sameSite === "None") parts.push("Secure");
   return parts.join("; ");
 }
 

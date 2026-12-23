@@ -3,6 +3,7 @@ import type { StoreItem } from "../../rules/src/catalog.js";
 import { AVATAR_ART } from "./avatars";
 import { winPoseSrc } from "./lineup";
 import { playUiClick } from "./sound";
+import { openExternalUrl } from "./native/shell";
 
 const TABS: Array<{ id: StoreItem["category"]; label: string }> = [
   { id: "character", label: "Characters" },
@@ -88,7 +89,7 @@ export function StoreScreen({ onClose, onChanged }: { onClose: () => void; onCha
         setError(payload.error ?? "Store coming soon");
         return;
       }
-      window.location.assign(payload.url);
+      await openExternalUrl(payload.url);
     } catch {
       setError("The store didn't answer.");
     } finally {

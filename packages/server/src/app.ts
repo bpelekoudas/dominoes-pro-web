@@ -27,6 +27,7 @@ import { Store } from "./db.js";
 import { denverDay, leaderboard, publicCard } from "./ranking.js";
 import { legalHtml } from "./legal.js";
 import { aliasRedirect, canonicalPage, publicBase, PUBLISHED_ORIGINS, withCanonical } from "./public-url.js";
+import { nativeCorsHeaders, nativeShellOrigin } from "./native-origin.js";
 import { cleanPulseNote, pulseName } from "./pulse.js";
 import { CoinShop, shopFromEnv, WEBHOOK_PATH } from "./stripe-shop.js";
 import {
@@ -146,11 +147,59 @@ export async function createApp(options: AppOptions = {}) {
   app.addHook("onRequest", async (request, reply) => {
     const target = aliasRedirect(requestHost(request), request.url);
     if (target) return reply.redirect(target, 301);
+    const origin = request.headers.origin;
+    if (request.method === "OPTIONS" && nativeShellOrigin(origin)) {
+      const headers = nativeCorsHeaders(origin as string);
+      for (const [name, value] of Object.entries(headers)) reply.header(name, value);
+      return reply.code(204).send();
+    }
+  });
+
+  app.addHook("onSend", async (request, reply, payload) => {
+    const origin = request.headers.origin;
+    if (!nativeShellOrigin(origin)) return payload;
+    const headers = nativeCorsHeaders(origin as string);
+    for (const [name, value] of Object.entries(headers)) reply.header(name, value);
+    return payload;
   });
 
   app.get("/health", async (_request, reply) => {
     if (lifecycle.draining) return reply.code(503).send({ ok: false });
     return { ok: true };
+  });
+
+  // Universal Links / App Links stay unpublished until the LLC store accounts exist.
+  app.get("/.well-known/apple-app-site-association", async (_request, reply) => {
+    const teamId = process.env.APPLE_TEAM_ID?.trim() ?? "";
+    if (!teamId) return reply.code(404).send({ error: "Not found" });
+    reply.type("application/json").header("cache-control", "no-cache");
+    return {
+      applinks: {
+        apps: [],
+        details: [
+          {
+            appID: `${teamId}.com.uhohdominoes.app`,
+            paths: ["/r/*", "/"],
+          },
+        ],
+      },
+    };
+  });
+
+  app.get("/.well-known/assetlinks.json", async (_request, reply) => {
+    const sha = process.env.ANDROID_CERT_SHA256?.trim() ?? "";
+    if (!sha) return reply.code(404).send({ error: "Not found" });
+    reply.type("application/json").header("cache-control", "no-cache");
+    return [
+      {
+        relation: ["delegate_permission/common.handle_all_urls"],
+        target: {
+          namespace: "android_app",
+          package_name: "com.uhohdominoes.app",
+          sha256_cert_fingerprints: sha.split(",").map((part) => part.trim()).filter(Boolean),
+        },
+      },
+    ];
   });
 
   app.get("/config.js", async (request, reply) => {
@@ -450,7 +499,7 @@ export async function createApp(options: AppOptions = {}) {
     if (!erased) return reply.code(400).send({ error: "That account cannot be deleted." });
     hub.scrubUser(user.id);
     accounts.logout(request.headers.cookie);
-    reply.header("set-cookie", sessionCookie("", request.protocol === "https", 0));
+    reply.header("set-cookie", sessionCookieFor(request, "", 0));
     return { ok: true };
   });
 
@@ -606,7 +655,7 @@ export async function createApp(options: AppOptions = {}) {
   app.post("/api/logout", async (request, reply) => {
     if (!originOk(request)) return reply.code(403).send({ error: "That request came from somewhere else." });
     accounts.logout(request.headers.cookie);
-    reply.header("set-cookie", sessionCookie("", request.protocol === "https", 0));
+    reply.header("set-cookie", sessionCookieFor(request, "", 0));
     return { ok: true };
   });
 
@@ -858,7 +907,7 @@ function requestPath(url: string): string {
 
 function sendAuthRedirect(reply: FastifyReply, request: FastifyRequest, result: SignInResult) {
   if (result.outcome === "ok" && result.token) {
-    reply.header("set-cookie", sessionCookie(result.token, request.protocol === "https", 30 * 24 * 60 * 60));
+    reply.header("set-cookie", sessionCookieFor(request, result.token, 30 * 24 * 60 * 60));
     return reply.redirect("/", 303);
   }
   if (result.outcome === "already-claimed") return reply.redirect("/?auth=claimed", 303);
@@ -876,8 +925,14 @@ function sendAuth(reply: FastifyReply, request: FastifyRequest, result: SignInRe
   if (result.outcome === "already-claimed") {
     return reply.code(409).send({ outcome: "already-claimed", current: result.current, existing: result.existing });
   }
-  if (result.token) reply.header("set-cookie", sessionCookie(result.token, request.protocol === "https", 30 * 24 * 60 * 60));
+  if (result.token) reply.header("set-cookie", sessionCookieFor(request, result.token, 30 * 24 * 60 * 60));
   return { user: result.user, outcome: "ok" as const };
+}
+
+function sessionCookieFor(request: FastifyRequest, token: string, maxAge: number): string {
+  const secure = request.protocol === "https";
+  const native = nativeShellOrigin(request.headers.origin) && secure;
+  return sessionCookie(token, secure, maxAge, native ? "None" : "Lax");
 }
 
 const cardHits = new Map<string, { at: number; n: number }>();
@@ -918,6 +973,8 @@ function originOk(request: FastifyRequest): boolean {
     return false;
   }
   if ((PUBLISHED_ORIGINS as readonly string[]).includes(parsed.origin)) return true;
+  // Node reports origin "null" for capacitor:// and ionic://. Use the raw header.
+  if (nativeShellOrigin(origin)) return true;
   const forwarded = request.headers["x-forwarded-host"];
   const forwardedHost = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(",")[0]?.trim();
   return parsed.host === request.headers.host || (!!forwardedHost && parsed.host === forwardedHost);

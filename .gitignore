@@ -11,3 +11,20 @@ playwright-report/
 test-results/
 /tmp/uhoh-shots/
 soak-reports/
+# Capacitor native build products. The ios/ and android/ projects themselves are committed.
+ios/App/Pods/
+ios/App/Podfile.lock
+ios/DerivedData/
+ios/App/App/public/
+android/.gradle/
+android/app/build/
+android/build/
+android/captures/
+android/local.properties
+android/app/src/main/assets/public/
+android/app/src/main/assets/capacitor.config.json
+android/app/src/main/assets/capacitor.plugins.json
+android/.idea/
+*.jks
+*.keystore
+keystore.properties

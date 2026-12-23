@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { isNativeShell } from "./native/runtime";
 
 const DISMISS = "uhoh.install.v2";
 
@@ -58,7 +59,7 @@ export function InstallHint() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (dismissed() || alreadyInstalled()) return;
+    if (isNativeShell() || dismissed() || alreadyInstalled()) return;
     if (/iPhone|iPad|iPod/i.test(navigator.userAgent)) {
       setKind("ios");
       return;

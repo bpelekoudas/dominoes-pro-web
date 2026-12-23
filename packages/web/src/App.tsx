@@ -37,6 +37,8 @@ import { gameTallyText } from "./game-tally.js";
 import { BUILD_SHA } from "./build-sha";
 import { BugReport } from "./bug-report";
 import { clientLog, reportClientFault } from "./client-log";
+import { pulsePlace } from "./feel/haptics";
+import { gameSocketUrl, onOpenRoom, publicPageOrigin } from "./native/runtime";
 
 interface ChatLine {
   id: number;
@@ -114,7 +116,7 @@ export function App() {
       }
       const mine = ++attempt;
       setStatus("connecting");
-      const next = new WebSocket(socketUrl());
+      const next = new WebSocket(gameSocketUrl());
       socket = next;
       socketRef.current = next;
       let opened = false;
@@ -528,7 +530,7 @@ export function Game({
   accountUser: AccountUser | null;
   onAccount: () => void;
 }) {
-  const link = tableLink(view.roomCode, window.__UHOH__?.publicUrl, location.origin);
+  const link = tableLink(view.roomCode, window.__UHOH__?.publicUrl, publicPageOrigin());
   const cosmetics = useMatchCosmetics();
   const tableArt = view.tableId ? `/store/${view.tableId}.webp?v=7` : null;
   const tileSkin = cosmetics.skin || "ivory";
@@ -590,6 +592,7 @@ export function Game({
       opponent && (cue.id === "clack" || cue.id === "clack-heavy") ? { ...cue, delay: cue.delay + motionMs(420) / 1000 } : cue,
     );
     playCues(cues);
+    if (!opponent) pulsePlace();
   }, [view.lastPlay?.seq]);
   useEffect(() => {
     if (yourTurn) playCues(cuesForTurn());
@@ -1820,11 +1823,6 @@ async function textLink(link: string, note: (value: string | null) => void) {
   }
   copyText(link);
   note("Link copied. Paste it into a text.");
-}
-
-function socketUrl(): string {
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  return `${proto}://${location.host}/ws`;
 }
 
 function roomFromLocation(): string | null {

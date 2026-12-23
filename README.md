@@ -94,6 +94,10 @@ The copy link uses that same `/config.js` address. `PUBLIC_URL` wins when it is 
 
 `https://uhoh-dominoes.onrender.com` and `www.uhohdominoes.com` answer with a 301 to `https://uhohdominoes.com`, except `/health`, `/api/…`, and `/ws`. The soak can keep using the Render hostname for those. Its phone step follows the redirect onto the custom domain.
 
+## Phone apps
+
+The same web build can ship inside iOS and Android shells. See [docs/MOBILE_APPS.md](docs/MOBILE_APPS.md). The live site, Render build, `/health`, `/admin`, and the service worker stay on the current commands.
+
 ## Deploy
 
 Any host that runs Node 22 can take this. Give it a persistent disk for the SQLite file, or the hands disappear when the machine restarts. The server listens on the `PORT` it is given (8787 when that variable is unset) and on every network interface, which is what a host's proxy expects.
