@@ -14,6 +14,24 @@ export function appleSignInEnabled(appleClientId: string | null | undefined): bo
   return typeof appleClientId === "string" && appleClientId.trim().length > 0;
 }
 
+/**
+ * Native iOS shows Sign in with Apple when the server has a bundle id.
+ * The website still waits for the full Apple OAuth env set.
+ */
+export function appleSignInVisible(input: {
+  appleClientId: string | null | undefined;
+  nativeIos: boolean;
+  appleNativeEnabled: boolean;
+}): boolean {
+  if (input.nativeIos) return input.appleNativeEnabled === true;
+  return appleSignInEnabled(input.appleClientId);
+}
+
+/** Google Identity Services is blocked inside a Capacitor WebView. */
+export function googleSignInUsesNative(nativeShell: boolean): boolean {
+  return nativeShell;
+}
+
 export function prefersRedirectSignInNow(): boolean {
   if (typeof navigator === "undefined") return false;
   const nav = navigator as Navigator & { standalone?: boolean };

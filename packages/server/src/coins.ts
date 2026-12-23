@@ -38,6 +38,20 @@ export function packByLookup(lookupKey: string): CoinPack | null {
   return COIN_PACKS.find((pack) => pack.lookupKey === lookupKey) ?? null;
 }
 
+/**
+ * App Store and Play product ids. Same string on both stores so RevenueCat
+ * can map one offering to the Gold Bones ledger the website already uses.
+ */
+export function iapProductId(lookupKey: string): string {
+  return lookupKey;
+}
+
+export function packByProductId(productId: string): CoinPack | null {
+  return packByLookup(productId);
+}
+
+export const NATIVE_STORE_MESSAGE = "Gold Bones in the app use the App Store or Google Play.";
+
 export function isTestSecretKey(key: string | null | undefined): key is string {
   return typeof key === "string" && key.startsWith("sk_test_") && key.length > "sk_test_".length;
 }

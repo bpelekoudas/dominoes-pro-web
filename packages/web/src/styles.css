@@ -2897,6 +2897,7 @@ body:has(.store-screen) { overflow: hidden; height: 100dvh; }
   text-align: left;
 }
 .coin-pack:disabled { opacity: 0.6; }
+.restore-purchases { width: 100%; }
 .coin-pack-count { font-size: 0.95rem; }
 .coin-pack-price { font-variant-numeric: tabular-nums; color: var(--gold); }
 .store-legal, .arcade-legal {

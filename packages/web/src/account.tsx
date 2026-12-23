@@ -3,7 +3,9 @@ import { CATALOG } from "../../rules/src/catalog.js";
 import { BUILD_SHA } from "./build-sha";
 import { Leaderboard, ProfileStats, RankLine, type RankFacts } from "./rank";
 import { AvatarFace, AvatarPicker } from "./avatars";
-import { appleSignInEnabled, prefersRedirectSignInNow } from "./auth-surface";
+import { appleSignInVisible, googleSignInUsesNative, prefersRedirectSignInNow } from "./auth-surface";
+import { nativeAppleSignIn, nativeGoogleSignIn, nativeIosShell } from "./native/auth";
+import { isNativeShell, onEmailToken } from "./native/runtime";
 import { readRememberedAge, rememberAge } from "./home-model";
 
 export interface AccountUser extends RankFacts {
@@ -218,8 +220,14 @@ export function useAccount(): AccountController {
       if (!stopped) setReady(true);
     };
     void load();
+    const stopEmail = onEmailToken((token) => {
+      if (startedEmailTokens.has(token)) return;
+      startedEmailTokens.add(token);
+      void consumeEmail(token, false);
+    });
     return () => {
       stopped = true;
+      stopEmail();
     };
     // consumeEmail is stable enough for the first paint; the token guard stops a second send.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -418,8 +426,14 @@ export function AccountLayer({ account }: { account: AccountController }) {
   const [googleReady, setGoogleReady] = useState(false);
   const googleClientId = window.__UHOH__?.googleClientId || null;
   const appleClientId = window.__UHOH__?.appleClientId || null;
-  const appleOn = appleSignInEnabled(appleClientId);
-  const redirectSignIn = prefersRedirectSignInNow();
+  const nativeShell = isNativeShell();
+  const nativeGoogle = googleSignInUsesNative(nativeShell);
+  const appleOn = appleSignInVisible({
+    appleClientId,
+    nativeIos: nativeIosShell(),
+    appleNativeEnabled: window.__UHOH__?.appleNativeEnabled === true,
+  });
+  const redirectSignIn = nativeShell ? false : prefersRedirectSignInNow();
   const [appleState, setAppleState] = useState("");
 
   useEffect(() => {
@@ -443,6 +457,7 @@ export function AccountLayer({ account }: { account: AccountController }) {
   useEffect(() => {
     setGoogleReady(false);
     setGoogleFailed(false);
+    if (nativeGoogle) return;
     if (!account.sheetOpen || !googleClientId || (!account.user?.ageOk && !account.ageChecked)) return;
     const parent = googleHost.current;
     if (!parent) return;
@@ -493,11 +508,21 @@ export function AccountLayer({ account }: { account: AccountController }) {
       window.clearInterval(watch);
       window.clearTimeout(giveUp);
     };
-  }, [account.sheetOpen, googleClientId, account.ageChecked, account.user?.ageOk]);
+  }, [account.sheetOpen, googleClientId, account.ageChecked, account.user?.ageOk, nativeGoogle]);
 
   if (!account.sheetOpen) return null;
 
   const startApple = async () => {
+    if (nativeIosShell()) {
+      const result = await nativeAppleSignIn();
+      if ("cancelled" in result) return;
+      if ("error" in result) {
+        account.tell(result.error);
+        return;
+      }
+      await account.signInApple(result.idToken, false);
+      return;
+    }
     if (!appleClientId) {
       await account.signInApple("", false);
       return;
@@ -601,14 +626,26 @@ export function AccountLayer({ account }: { account: AccountController }) {
         ) : null}
         {account.page === "profile" ? (
           <div className="provider-list" data-auth-ux={redirectSignIn ? "redirect" : "popup"} data-apple={appleOn ? "on" : "off"} data-google={googleFailed ? "failed" : googleReady ? "ready" : googleClientId ? "waiting" : "off"}>
-            {googleClientId && !googleFailed && (account.user?.ageOk || account.ageChecked) ? (
+            {googleClientId && !nativeGoogle && !googleFailed && (account.user?.ageOk || account.ageChecked) ? (
               <div className="google-host" ref={googleHost} />
             ) : null}
             <button
               type="button"
               className="provider-button google"
-              hidden={googleReady && !googleFailed}
+              hidden={!nativeGoogle && googleReady && !googleFailed}
               onClick={() => {
+                if (nativeGoogle) {
+                  void (async () => {
+                    const result = await nativeGoogleSignIn();
+                    if ("cancelled" in result) return;
+                    if ("error" in result) {
+                      account.tell(result.error);
+                      return;
+                    }
+                    await account.signInGoogle(result.idToken, false);
+                  })();
+                  return;
+                }
                 if (googleFailed || (googleClientId && !googleReady)) {
                   account.tell("Google could not open here. Use the email link, or open this site in Safari or Chrome.");
                   return;

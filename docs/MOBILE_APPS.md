@@ -31,7 +31,7 @@ What that requires, and what this branch does:
 4. **Service worker.** The native shell does not register `sw.js`, and it unregisters any leftover worker. The website still registers and updates the worker exactly as before.
 5. **Invite links.** Copied room links keep using `https://uhohdominoes.com/r/CODE`, not `capacitor://localhost`.
 
-Guest play, the table socket, and the seat token in `localStorage` work in the native shell. Google / Apple / email sign-in, Stripe Checkout, Sign in with Apple, and native In-App Purchases still need the store accounts. Those steps are listed below.
+Guest play, the table socket, and the seat token in `localStorage` work in the native shell. Native In-App Purchases and Sign in with Apple are wired and stay closed until the env vars below are set. The website keeps Stripe Checkout and hides Apple until the Apple Developer account is active.
 
 ## What is ready now
 
@@ -113,14 +113,37 @@ Do these in order. None of them belong in git as secrets.
 
 ### Sign in with Apple (native)
 
-The website already has Sign in with Apple once `APPLE_CLIENT_ID`, `APPLE_TEAM_ID`, `APPLE_KEY_ID`, and `APPLE_PRIVATE_KEY` are set. See [ACCOUNTS.md](../ACCOUNTS.md).
+The website already has Sign in with Apple once `APPLE_CLIENT_ID`, `APPLE_TEAM_ID`, `APPLE_KEY_ID`, and `APPLE_PRIVATE_KEY` are set. See [ACCOUNTS.md](../ACCOUNTS.md). The website button stays hidden until those four values are present.
 
-For the store app, Apple Guideline 4.8 requires Sign in with Apple if Google or another third-party login is offered:
+The iOS shell uses native Sign in with Apple (`@capawesome/capacitor-apple-sign-in`). The identity token audience is the bundle id `com.uhohdominoes.app`, not the website Services ID. The server accepts both audiences.
 
-1. Enable Sign in with Apple on the App ID.
-2. Keep the website Services ID for the browser.
-3. Add a native Sign in with Apple plugin in a later phase, and send the identity token to the existing `/api/auth/apple` route.
-4. Until that plugin ships, keep Google sign-in off the native sheet or offer email / guest only.
+Apple Guideline 4.8 requires Sign in with Apple if Google or another third-party login is offered:
+
+1. Enable Sign in with Apple on App ID `com.uhohdominoes.app`.
+2. Keep the website Services ID for the browser. That Services ID stays `APPLE_CLIENT_ID`.
+3. Set Render env `APPLE_BUNDLE_ID=com.uhohdominoes.app` or `APPLE_NATIVE_SIGNIN=1`. After the next deploy, `/config.js` sends `appleNativeEnabled: true` and the iOS sheet shows **Sign in with Apple**.
+4. The website still hides Apple until the four website Apple values are set.
+5. In Xcode, confirm the Sign in with Apple capability on the App target. The entitlements file already lists it.
+
+Until `APPLE_BUNDLE_ID` / `APPLE_NATIVE_SIGNIN` is set, the native Apple button stays off and `/api/auth/apple` stays unconfigured unless the website Apple keys are present.
+
+### Google sign-in in the native shells
+
+Google blocks OAuth inside an embedded WebView (`disallowed_useragent`). The native apps do **not** load Google Identity Services. They use `@capgo/capacitor-social-login`, which opens the system Google account picker and returns an ID token to the existing `/api/auth/google` route.
+
+Create these OAuth clients in the same Google Cloud project as the website client:
+
+| Client | Needed for | Notes |
+| --- | --- | --- |
+| Web | Website, Android, and the ID token audience | Existing `GOOGLE_CLIENT_ID` |
+| iOS | Native iOS Google Sign-In | Bundle id `com.uhohdominoes.app`. Set Render env `GOOGLE_IOS_CLIENT_ID` |
+| Android | Lets Google recognize the Play / debug cert | Package `com.uhohdominoes.app` plus SHA-1 of the debug, upload, and Play App Signing keys. The Android client id is not stored in the app |
+
+On iOS, add the reversed iOS client id URL scheme (`com.googleusercontent.apps.…`) to `CFBundleURLTypes` in `ios/App/App/Info.plist` after the Google iOS client exists. Keep the existing `uhohdominoes` scheme.
+
+Until `GOOGLE_CLIENT_ID` is set, native Google stays off and the sheet offers email or guest. Until `GOOGLE_IOS_CLIENT_ID` is set, iOS Google tells the player to use the email link.
+
+Email magic links requested from a native origin use `uhohdominoes://signin?email-token=…` so the installed app can finish sign-in. The email also includes the `https://uhohdominoes.com/?email-token=…` fallback.
 
 ### Google Play Console
 
@@ -139,13 +162,64 @@ keytool -genkey -v -keystore uhoh-upload.jks -alias uhoh -keyalg RSA -keysize 20
 
 ### Native In-App Purchases
 
-The website sells Gold Bones through Stripe Checkout. App Store and Play rules require native IAP for digital goods consumed in the app.
+The website sells Gold Bones through Stripe Checkout. App Store and Play rules require native IAP for digital goods consumed in the app. The native shells never call `/api/shop/checkout`. A Capacitor origin that tries Stripe Checkout gets **403**.
 
-Until IAP is built:
+This tree uses **RevenueCat** (`@revenuecat/purchases-capacitor`) instead of separate StoreKit 2 and Play Billing integrations:
 
-- Do not submit a store build that opens Stripe Checkout for Gold Bones.
-- Guest play, vs computer, and private tables can ship first.
-- Next phase: StoreKit / Play Billing products that credit the same Gold Bones ledger the server already uses.
+- One Capacitor 8 plugin wraps StoreKit and Google Play Billing, including restore.
+- RevenueCat verifies the store receipt. The game server then credits Gold Bones.
+- Consumable bookkeeping stays on our ledger (`iap_purchases` / `iap_events`), keyed by store transaction id, same idempotent wallet update as Stripe.
+- Direct StoreKit + Play Billing would mean two native stacks, two receipt APIs, and two webhook formats to maintain.
+
+Until the keys below are set, the native store shows **Store coming soon**. The website Stripe shop is unchanged.
+
+#### Product IDs
+
+Create these as **consumable** products on both stores. The product id matches the website lookup key.
+
+| Product id | Price | Gold Bones |
+| --- | --- | --- |
+| `coins_099` | $0.99 | 100 |
+| `coins_499` | $4.99 | 600 |
+| `coins_999` | $9.99 | 1,400 |
+| `coins_1999` | $19.99 | 3,200 |
+
+#### App Store Connect
+
+1. Open the UhOh Dominoes app, then **In-App Purchases**.
+2. Create each product id above as a Consumable. Use the prices in the table.
+3. Enable the In-App Purchase capability on the Xcode App target.
+4. Create an In-App Purchase key if RevenueCat asks for StoreKit 2 server credentials.
+
+#### Google Play Console
+
+1. Open UhOh Dominoes → Monetize → In-app products.
+2. Create the same four product ids as managed products / consumables.
+3. The Android manifest already requests `com.android.vending.BILLING`.
+4. `MainActivity` uses `launchMode=singleTop` so a Play purchase is not cancelled when the banking app opens.
+
+#### RevenueCat
+
+1. Create a RevenueCat project for UhOh Dominoes.
+2. Add the iOS app (`com.uhohdominoes.app`) and the Android app (`com.uhohdominoes.app`).
+3. Connect App Store Connect and Play Console credentials in RevenueCat.
+4. Create products `coins_099`, `coins_499`, `coins_999`, `coins_1999`. An offering is optional; the app fetches those product ids directly.
+5. Copy the public SDK keys and the secret API key. Set Render env vars:
+
+| Name | Needed for |
+| --- | --- |
+| `REVENUECAT_IOS_API_KEY` | Public iOS SDK key (`appl_…`). Safe to expose in `/config.js`. |
+| `REVENUECAT_ANDROID_API_KEY` | Public Android SDK key (`goog_…`). Safe to expose in `/config.js`. |
+| `REVENUECAT_SECRET_KEY` | Server REST reads of a subscriber's purchases. Never send this to the app. |
+| `REVENUECAT_WEBHOOK_AUTH` | Authorization header value configured on the RevenueCat webhook. At least 16 characters. |
+| `REVENUECAT_WEBHOOK_SIGNING_SECRET` | Optional. When set, the server also checks `X-RevenueCat-Webhook-Signature`. |
+
+6. Point the RevenueCat webhook at `https://uhohdominoes.com/api/revenuecat/webhook`. Set the same Authorization header value as `REVENUECAT_WEBHOOK_AUTH`.
+7. The app identifies the RevenueCat customer as the UhOh user id, so a webhook can credit the same wallet.
+
+The native store opens only when at least one public SDK key, the secret key, and the webhook auth value are all set. Restore Purchases calls RevenueCat restore, then `/api/shop/iap/restore`, which credits any store transaction that is not already on the ledger.
+
+A store build still needs the Apple and Google accounts. Guest play can ship before IAP is open.
 
 ### Other store notes
 

@@ -2,6 +2,7 @@ import { Capacitor } from "@capacitor/core";
 import { PRODUCTION_ORIGIN, nativeSocketUrl, resolveNativeUrl } from "./origins";
 
 const OPEN_ROOM = "uhoh-open-room";
+const EMAIL_TOKEN = "uhoh-email-token";
 
 export function isNativeShell(): boolean {
   try {
@@ -92,4 +93,19 @@ export function onOpenRoom(handler: (code: string) => void): () => void {
   };
   window.addEventListener(OPEN_ROOM, listener);
   return () => window.removeEventListener(OPEN_ROOM, listener);
+}
+
+export function announceEmailToken(token: string): void {
+  const path = `/?email-token=${encodeURIComponent(token)}`;
+  history.replaceState(null, "", path);
+  window.dispatchEvent(new CustomEvent(EMAIL_TOKEN, { detail: token }));
+}
+
+export function onEmailToken(handler: (token: string) => void): () => void {
+  const listener = (event: Event) => {
+    const token = (event as CustomEvent<string>).detail;
+    if (typeof token === "string" && token) handler(token);
+  };
+  window.addEventListener(EMAIL_TOKEN, listener);
+  return () => window.removeEventListener(EMAIL_TOKEN, listener);
 }

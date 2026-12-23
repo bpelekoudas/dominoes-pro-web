@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  emailTokenFromDeepLink,
   nativeShellOrigin,
   nativeSocketUrl,
   remoteServerPath,
@@ -34,5 +35,12 @@ describe("roomFromDeepLink", () => {
     expect(roomFromDeepLink("https://uhohdominoes.com/?room=ZX9K2Q")).toBe("ZX9K2Q");
     expect(roomFromDeepLink("uhohdominoes://r/HELLO1")).toBe("HELLO1");
     expect(roomFromDeepLink("https://uhohdominoes.com/")).toBeNull();
+  });
+
+  it("reads an email sign-in token from the app scheme or the live site", () => {
+    const token = "abcdefghijklmnopqrstuvwxyz";
+    expect(emailTokenFromDeepLink(`uhohdominoes://signin?email-token=${token}`)).toBe(token);
+    expect(emailTokenFromDeepLink(`https://uhohdominoes.com/?email-token=${token}`)).toBe(token);
+    expect(emailTokenFromDeepLink("uhohdominoes://signin")).toBeNull();
   });
 });

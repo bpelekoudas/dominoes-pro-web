@@ -4,6 +4,8 @@ import { AVATAR_ART } from "./avatars";
 import { winPoseSrc } from "./lineup";
 import { playUiClick } from "./sound";
 import { openExternalUrl } from "./native/shell";
+import { isNativeShell } from "./native/runtime";
+import { buyNativePack, nativeIapReady, restoreNativePurchases } from "./native/iap";
 
 const TABS: Array<{ id: StoreItem["category"]; label: string }> = [
   { id: "character", label: "Characters" },
@@ -38,6 +40,7 @@ interface StoreState {
 
 interface ShopPack {
   lookupKey: string;
+  productId?: string;
   cents: number;
   coins: number;
   name: string;
@@ -46,6 +49,7 @@ interface ShopPack {
 interface ShopState {
   open: boolean;
   packs: ShopPack[];
+  restore?: boolean;
 }
 
 export function StoreScreen({ onClose, onChanged }: { onClose: () => void; onChanged: () => void }) {
@@ -68,7 +72,7 @@ export function StoreScreen({ onClose, onChanged }: { onClose: () => void; onCha
         return;
       }
       setState((await response.json()) as StoreState);
-      const shopResponse = await fetch("/api/shop");
+      const shopResponse = await fetch(isNativeShell() ? "/api/shop/native" : "/api/shop");
       if (shopResponse.ok) setShop((await shopResponse.json()) as ShopState);
       setError(null);
       return;
@@ -79,6 +83,10 @@ export function StoreScreen({ onClose, onChanged }: { onClose: () => void; onCha
     setBusy(true);
     setError(null);
     try {
+      if (isNativeShell()) {
+        await buyNativeGold(lookupKey);
+        return;
+      }
       const response = await fetch("/api/shop/checkout", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -90,6 +98,67 @@ export function StoreScreen({ onClose, onChanged }: { onClose: () => void; onCha
         return;
       }
       await openExternalUrl(payload.url);
+    } catch {
+      setError("The store didn't answer.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const buyNativeGold = async (lookupKey: string) => {
+    if (!nativeIapReady()) {
+      setError("Store coming soon");
+      return;
+    }
+    const me = await fetch("/api/me");
+    if (!me.ok) {
+      setError("Sign in or continue as a guest, then buy Gold Bones.");
+      return;
+    }
+    const userId = ((await me.json()) as { user?: { id?: string } }).user?.id ?? "";
+    const bought = await buyNativePack(lookupKey, userId);
+    if ("cancelled" in bought) return;
+    if ("error" in bought) {
+      setError(bought.error);
+      return;
+    }
+    const credited = await fetch("/api/shop/iap", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ productId: bought.productId, transactionId: bought.transactionId }),
+    });
+    const payload = (await credited.json()) as { goldBones?: number; error?: string };
+    if (!credited.ok) {
+      setError(payload.error ?? "The purchase could not be checked.");
+      return;
+    }
+    await load();
+    onChanged();
+  };
+
+  const restorePacks = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const me = await fetch("/api/me");
+      if (!me.ok) {
+        setError("Sign in or continue as a guest, then restore purchases.");
+        return;
+      }
+      const userId = ((await me.json()) as { user?: { id?: string } }).user?.id ?? "";
+      const restored = await restoreNativePurchases(userId);
+      if (restored.error) {
+        setError(restored.error);
+        return;
+      }
+      const response = await fetch("/api/shop/iap/restore", { method: "POST" });
+      const payload = (await response.json()) as { error?: string };
+      if (!response.ok) {
+        setError(payload.error ?? "Purchases could not be restored.");
+        return;
+      }
+      await load();
+      onChanged();
     } catch {
       setError("The store didn't answer.");
     } finally {
@@ -150,7 +219,7 @@ export function StoreScreen({ onClose, onChanged }: { onClose: () => void; onCha
           </strong>
         </span>
       </p>
-      <section className="coin-packs" aria-label="Gold Bones" data-shop={shop?.open ? "open" : "soon"}>
+      <section className="coin-packs" aria-label="Gold Bones" data-shop={shop?.open ? "open" : "soon"} data-pay={isNativeShell() ? "iap" : "stripe"}>
         {shop && !shop.open ? <p className="coin-soon">Store coming soon</p> : null}
         {shop?.open
           ? shop.packs.map((pack) => (
@@ -160,7 +229,7 @@ export function StoreScreen({ onClose, onChanged }: { onClose: () => void; onCha
                 className="coin-pack"
                 disabled={busy}
                 data-pack={pack.lookupKey}
-                onClick={press(() => void buyPack(pack.lookupKey))}
+                onClick={press(() => void buyPack(pack.productId ?? pack.lookupKey))}
               >
                 <span className="coin-pack-count">{format(pack.coins)} Gold Bones</span>
                 <span className="coin-pack-price">{money(pack.cents)}</span>
@@ -168,7 +237,18 @@ export function StoreScreen({ onClose, onChanged }: { onClose: () => void; onCha
             ))
           : null}
       </section>
-      {shop?.open ? <p className="hint">Pay opens Stripe Checkout. Apple Pay and Google Pay show up there when this phone has them.</p> : null}
+      {shop?.open && isNativeShell() ? (
+        <button type="button" className="capsule capsule-back restore-purchases" disabled={busy} data-action="restore-purchases" onClick={press(() => void restorePacks())}>
+          Restore Purchases
+        </button>
+      ) : null}
+      {shop?.open ? (
+        <p className="hint">
+          {isNativeShell()
+            ? "Pay uses the App Store or Google Play. Restore Purchases syncs Gold Bones already bought on this Apple ID or Google account."
+            : "Pay opens Stripe Checkout. Apple Pay and Google Pay show up there when this phone has them."}
+        </p>
+      ) : null}
       <nav className="store-legal" aria-label="Legal">
         <a href="/terms">Terms</a>
         <a href="/privacy">Privacy</a>

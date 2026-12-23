@@ -14,6 +14,9 @@ dependencies {
     implementation project(':capacitor-haptics')
     implementation project(':capacitor-splash-screen')
     implementation project(':capacitor-status-bar')
+    implementation project(':capawesome-capacitor-apple-sign-in')
+    implementation project(':capgo-capacitor-social-login')
+    implementation project(':revenuecat-purchases-capacitor')
 
 }
 
