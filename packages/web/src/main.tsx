@@ -8,12 +8,14 @@ import { applyA11y } from "./a11y";
 import { App } from "./App";
 import { PortraitOverlay } from "./portrait";
 import { reportClientFault } from "./client-log";
+import { hideNativeSplash, prepareNativeShell } from "./native/shell";
+import { isNativeShell } from "./native/runtime";
 import "./styles.css";
 
 applyA11y();
 document.documentElement.style.setProperty("--motion", String(MOTION));
 
-if (import.meta.env.PROD && "serviceWorker" in navigator) {
+if (!isNativeShell() && import.meta.env.PROD && "serviceWorker" in navigator) {
   const hadController = Boolean(navigator.serviceWorker.controller);
   let refreshing = false;
   const reloadForUpdate = () => {
@@ -58,9 +60,17 @@ window.addEventListener("unhandledrejection", (event) => {
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing root.");
-createRoot(root).render(
-  <StrictMode>
-    <App />
-    <PortraitOverlay />
-  </StrictMode>,
-);
+const mountNode = root;
+
+async function mount(): Promise<void> {
+  if (isNativeShell()) await prepareNativeShell();
+  createRoot(mountNode).render(
+    <StrictMode>
+      <App />
+      <PortraitOverlay />
+    </StrictMode>,
+  );
+  if (isNativeShell()) await hideNativeSplash();
+}
+
+void mount();
