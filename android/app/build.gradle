@@ -1,5 +1,40 @@
 apply plugin: 'com.android.application'
 
+def readBuildValue = { String name ->
+    def fromEnv = System.getenv(name)
+    if (fromEnv != null && fromEnv.trim()) {
+        return fromEnv.trim()
+    }
+    if (project.hasProperty(name)) {
+        def fromProp = project.property(name)
+        if (fromProp != null && fromProp.toString().trim()) {
+            return fromProp.toString().trim()
+        }
+    }
+    return null
+}
+
+def releaseStorePath = readBuildValue('ANDROID_KEYSTORE_PATH')
+def releaseStorePassword = readBuildValue('ANDROID_KEYSTORE_PASSWORD')
+def releaseKeyAlias = readBuildValue('ANDROID_KEY_ALIAS')
+def releaseKeyPassword = readBuildValue('ANDROID_KEY_PASSWORD')
+def releaseSigningValues = [releaseStorePath, releaseStorePassword, releaseKeyAlias, releaseKeyPassword]
+def releaseSigningPresent = releaseSigningValues.any { it }
+def releaseSigningReady = releaseSigningValues.every { it }
+
+if (releaseSigningPresent && !releaseSigningReady) {
+    throw new GradleException(
+        'Release signing is incomplete. Set ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD together, or leave all four unset for an unsigned local build.'
+    )
+}
+
+if (releaseSigningReady && !file(releaseStorePath).exists()) {
+    throw new GradleException("ANDROID_KEYSTORE_PATH does not exist: ${releaseStorePath}")
+}
+
+def versionCodeOverride = readBuildValue('ANDROID_VERSION_CODE')
+def versionNameOverride = readBuildValue('ANDROID_VERSION_NAME')
+
 android {
     namespace = "com.uhohdominoes.app"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -7,8 +42,8 @@ android {
         applicationId "com.uhohdominoes.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode versionCodeOverride ? versionCodeOverride.toInteger() : 1
+        versionName versionNameOverride ?: "1.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -16,10 +51,23 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        if (releaseSigningReady) {
+            release {
+                storeFile file(releaseStorePath)
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
     buildTypes {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            if (releaseSigningReady) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 }

@@ -28,3 +28,4 @@ android/.idea/
 *.jks
 *.keystore
 keystore.properties
+key.properties
