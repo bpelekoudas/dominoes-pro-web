@@ -83,6 +83,16 @@ From Linux, after the Android SDK is installed:
 cd android && ./gradlew assembleDebug
 ```
 
+A signed Play upload bundle can be built without Android Studio. Set the four signing env vars below, then:
+
+```bash
+npm run build
+npx cap sync android
+cd android && ./gradlew bundleRelease
+```
+
+Gradle reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`. Optional `ANDROID_VERSION_CODE` and `ANDROID_VERSION_NAME` override the defaults in `android/app/build.gradle` (`1` and `1.0`). Leave the four signing vars unset for an unsigned local `bundleRelease`. The GitHub Actions workflow in the Play Console section builds the same signed `.aab` on `ubuntu-latest`.
+
 ## Icons and splash
 
 Source art lives in `resources/`:
@@ -155,10 +165,22 @@ Email magic links requested from a native origin use `uhohdominoes://signin?emai
 keytool -genkey -v -keystore uhoh-upload.jks -alias uhoh -keyalg RSA -keysize 2048 -validity 10000
 ```
 
-4. Put signing config in Android Studio (`Build > Generate Signed Bundle`) or in a local `keystore.properties` that stays gitignored.
-5. Copy the Play App Signing SHA-256 fingerprint.
-6. Set Render env `ANDROID_CERT_SHA256` to that fingerprint (comma-separate if Play also lists the upload cert). After deploy, `https://uhohdominoes.com/.well-known/assetlinks.json` must return JSON.
-7. Add an intent filter for `https://uhohdominoes.com/r/` (already scaffolded) and verify App Links in Play Console.
+On current JDKs, `keytool` writes a PKCS12 keystore. Use the same value for the store password and the key password unless the keystore is created with `-storetype JKS`.
+
+4. Add these four GitHub repository secrets (**Settings → Secrets and variables → Actions**):
+
+| Secret | Value |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | Base64 of `uhoh-upload.jks`. On macOS: `base64 -i uhoh-upload.jks \| tr -d '\n'`. On Linux: `base64 -w 0 uhoh-upload.jks`. |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore password |
+| `ANDROID_KEY_ALIAS` | Key alias (`uhoh` in the example above) |
+| `ANDROID_KEY_PASSWORD` | Key password |
+
+5. Open **Actions → Android release bundle → Run workflow**. Optional inputs: `version_code` (default `1`) and `version_name` (default `1.0.0`). Download the signed `app-release.aab` artifact named with that version, then upload it in Play Console.
+6. Local signed builds use the same keystore through env vars: `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`. `*.jks`, `*.keystore`, `keystore.properties`, and `key.properties` stay gitignored.
+7. Copy the Play App Signing SHA-256 fingerprint.
+8. Set Render env `ANDROID_CERT_SHA256` to that fingerprint (comma-separate if Play also lists the upload cert). After deploy, `https://uhohdominoes.com/.well-known/assetlinks.json` must return JSON.
+9. Add an intent filter for `https://uhohdominoes.com/r/` (already scaffolded) and verify App Links in Play Console.
 
 ### Native In-App Purchases
 
