@@ -28,7 +28,7 @@ import { Cosmetics } from "./cosmetics.js";
 import { Store } from "./db.js";
 import { denverDay, leaderboard, publicCard } from "./ranking.js";
 import { legalHtml } from "./legal.js";
-import { aliasRedirect, canonicalPage, publicBase, PUBLISHED_ORIGINS, withCanonical } from "./public-url.js";
+import { aliasRedirect, canonicalPage, publicBase, PUBLISHED_ORIGINS, withCanonical, withSocialPreview } from "./public-url.js";
 import { nativeCorsHeaders, nativeShellOrigin } from "./native-origin.js";
 import { cleanPulseNote, pulseName } from "./pulse.js";
 import { CoinShop, shopFromEnv, WEBHOOK_PATH } from "./stripe-shop.js";
@@ -863,10 +863,31 @@ export async function createApp(options: AppOptions = {}) {
         },
       });
       const indexFile = path.join(webDist, "index.html");
+      const sendAppHtml = (request: FastifyRequest, reply: FastifyReply) => {
+        reply.type("text/html; charset=utf-8").header("cache-control", "no-cache");
+        const html = withSocialPreview(
+          withCanonical(readFileSync(indexFile, "utf8"), canonicalPage(request.url)),
+          request.url,
+        );
+        return reply.send(html);
+      };
+      // Static would otherwise serve index.html for `/` and skip invite tags on `/?room=`.
+      app.get("/", (request, reply) => {
+        if (!existsSync(indexFile)) return reply.code(404).send({ error: "Not found" });
+        return sendAppHtml(request, reply);
+      });
+      app.get("/index.html", (request, reply) => {
+        if (!existsSync(indexFile)) return reply.code(404).send({ error: "Not found" });
+        return sendAppHtml(request, reply);
+      });
       app.setNotFoundHandler((request, reply) => {
-        if (request.method === "GET" && !request.url.startsWith("/ws") && existsSync(indexFile)) {
-          reply.type("text/html; charset=utf-8").header("cache-control", "no-cache");
-          return reply.send(withCanonical(readFileSync(indexFile, "utf8"), canonicalPage(request.url)));
+        const pathOnly = (request.url.split("?")[0] ?? "/").replace(/\/{2,}/g, "/") || "/";
+        // Missing share images must 404. The SPA fallback would otherwise return HTML as the "image".
+        if (pathOnly === "/og" || pathOnly.startsWith("/og/")) {
+          return reply.code(404).send({ error: "Not found" });
+        }
+        if ((request.method === "GET" || request.method === "HEAD") && !request.url.startsWith("/ws") && existsSync(indexFile)) {
+          return sendAppHtml(request, reply);
         }
         return reply.code(404).send({ error: "Not found" });
       });
