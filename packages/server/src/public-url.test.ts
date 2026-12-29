@@ -1,5 +1,33 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { aliasRedirect, canonicalPage, publicBase, withCanonical } from "./public-url.js";
+import {
+  aliasRedirect,
+  canonicalPage,
+  INVITE_PREVIEW,
+  isInvitePreview,
+  MAIN_PREVIEW,
+  publicBase,
+  withCanonical,
+  withSocialPreview,
+} from "./public-url.js";
+
+const indexHtml = readFileSync(
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../web/index.html"),
+  "utf8",
+);
+
+function previewHtml(requestUrl: string): string {
+  return withSocialPreview(withCanonical(indexHtml, canonicalPage(requestUrl)), requestUrl);
+}
+
+function metaText(html: string): string {
+  return html
+    .split("\n")
+    .filter((line) => /<(?:title|meta)\b/.test(line) && !/og:url/.test(line))
+    .join("\n");
+}
 
 describe("publicBase", () => {
   it("uses PUBLIC_URL and drops a trailing slash", () => {
@@ -68,5 +96,70 @@ describe("canonical page", () => {
     expect(withCanonical(html, "https://uhohdominoes.com/r/AB12CD")).toBe(
       '<link rel="canonical" href="https://uhohdominoes.com/r/AB12CD" /><meta property="og:url" content="https://uhohdominoes.com/r/AB12CD" />',
     );
+  });
+});
+
+describe("social preview cards", () => {
+  it("puts the main card tags in the app shell", () => {
+    expect(indexHtml).toContain(`<meta name="description" content="${MAIN_PREVIEW.description}" />`);
+    expect(indexHtml).toContain(`<meta property="og:title" content="${MAIN_PREVIEW.title}" />`);
+    expect(indexHtml).toContain(`<meta property="og:description" content="${MAIN_PREVIEW.description}" />`);
+    expect(indexHtml).toContain(`<meta property="og:image" content="${MAIN_PREVIEW.image}" />`);
+    expect(indexHtml).toContain('<meta property="og:image:width" content="1200" />');
+    expect(indexHtml).toContain('<meta property="og:image:height" content="630" />');
+    expect(indexHtml).toContain(`<meta property="og:image:alt" content="${MAIN_PREVIEW.alt}" />`);
+    expect(indexHtml).toContain('<meta name="twitter:card" content="summary_large_image" />');
+    expect(indexHtml).toContain(`<meta name="twitter:image" content="${MAIN_PREVIEW.image}" />`);
+    expect(MAIN_PREVIEW.image.startsWith("https://")).toBe(true);
+  });
+
+  it("keeps the main card on the homepage and other app pages", () => {
+    for (const url of ["/", "/terms", "/privacy", "/nope"]) {
+      const html = previewHtml(url);
+      expect(isInvitePreview(url)).toBe(false);
+      expect(html).toContain(`<meta property="og:title" content="${MAIN_PREVIEW.title}" />`);
+      expect(html).toContain(`<meta property="og:image" content="${MAIN_PREVIEW.image}" />`);
+    }
+    expect(previewHtml("/")).toContain('<link rel="canonical" href="https://uhohdominoes.com/" />');
+    expect(previewHtml("/")).toContain('<meta property="og:url" content="https://uhohdominoes.com/" />');
+    const terms = previewHtml("/terms");
+    expect(terms).toContain('<link rel="canonical" href="https://uhohdominoes.com/terms" />');
+    expect(terms).toContain('<meta property="og:url" content="https://uhohdominoes.com/terms" />');
+  });
+
+  it("serves the invite card for /r/ links and keeps the room on the canonical URL", () => {
+    const html = previewHtml("/r/fake99");
+    expect(isInvitePreview("/r/fake99")).toBe(true);
+    expect(isInvitePreview("/r/FAKE99/")).toBe(true);
+    expect(html).toContain(`<meta property="og:title" content="${INVITE_PREVIEW.title}" />`);
+    expect(html).toContain(`<meta property="og:description" content="${INVITE_PREVIEW.description}" />`);
+    expect(html).toContain(`<meta name="description" content="${INVITE_PREVIEW.description}" />`);
+    expect(html).toContain(`<meta property="og:image" content="${INVITE_PREVIEW.image}" />`);
+    expect(html).toContain(`<meta property="og:image:alt" content="${INVITE_PREVIEW.alt}" />`);
+    expect(html).toContain('<meta name="twitter:card" content="summary_large_image" />');
+    expect(html).toContain(`<meta name="twitter:image" content="${INVITE_PREVIEW.image}" />`);
+    expect(html).toContain('<link rel="canonical" href="https://uhohdominoes.com/r/FAKE99" />');
+    expect(html).toContain('<meta property="og:url" content="https://uhohdominoes.com/r/FAKE99" />');
+    expect(metaText(html).toLowerCase()).not.toContain("fake99");
+    expect(INVITE_PREVIEW.image.startsWith("https://")).toBe(true);
+  });
+
+  it("serves the invite card for a legacy ?room= link without putting the code in meta text", () => {
+    const html = previewHtml("/?room=ZX9K2Q");
+    expect(isInvitePreview("/?room=ZX9K2Q")).toBe(true);
+    expect(html).toContain(`<meta property="og:title" content="${INVITE_PREVIEW.title}" />`);
+    expect(html).toContain(`<meta property="og:image" content="${INVITE_PREVIEW.image}" />`);
+    expect(html).toContain('<link rel="canonical" href="https://uhohdominoes.com/" />');
+    expect(html).toContain('<meta property="og:url" content="https://uhohdominoes.com/" />');
+    expect(html.toLowerCase()).not.toContain("zx9k2q");
+  });
+
+  it("keeps the main card when the room value is not a real invite code", () => {
+    for (const url of ["/r/ab", "/r/toolong99", "/r/bad-code", "/?room=xx", "/?room=nope!", "/?room="]) {
+      expect(isInvitePreview(url)).toBe(false);
+      const html = previewHtml(url);
+      expect(html).toContain(`<meta property="og:title" content="${MAIN_PREVIEW.title}" />`);
+      expect(html).toContain(`<meta property="og:image" content="${MAIN_PREVIEW.image}" />`);
+    }
   });
 });
