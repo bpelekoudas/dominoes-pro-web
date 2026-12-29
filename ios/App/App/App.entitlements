@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Enable Associated Domains on the App ID after the Apple Developer account is active. -->
+	<key>com.apple.developer.associated-domains</key>
+	<array>
+		<string>applinks:uhohdominoes.com</string>
+	</array>
+	<!-- Enable Sign in with Apple on the App ID after the Apple Developer account is active. -->
+	<key>com.apple.developer.applesignin</key>
+	<array>
+		<string>Default</string>
+	</array>
+</dict>
+</plist>
